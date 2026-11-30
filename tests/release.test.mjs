@@ -270,7 +270,7 @@ async function workflowFile(name) {
 const repositoryGuard =
   "github.repository == 'lunchbox-labs/model-profiles-plugin' && github.event_name == 'workflow_dispatch'";
 
-test("a manual run on main verifies the packages' version, runs Check, publishes to npm and releases", async () => {
+test("a manual run on main verifies the packages' version, publishes to npm and releases", async () => {
   const { workflow } = await workflowFile("release.yml");
   assert.equal(workflow.name, "Release");
   assert.equal(workflow["run-name"], undefined);
@@ -292,39 +292,26 @@ test("a manual run on main verifies the packages' version, runs Check, publishes
   assert.deepEqual(Object.keys(workflow.jobs), [
     "version",
     "verify",
-    "check",
     "publish",
     "release",
   ]);
   assert.deepEqual(workflow.permissions, { contents: "read" });
-  const {
-    version: versionJob,
-    verify,
-    check,
-    publish,
-    release,
-  } = workflow.jobs;
+  const { version: versionJob, verify, publish, release } = workflow.jobs;
   assert.equal(versionJob.name, "Release version");
   assert.equal(verify.name, "Verify");
-  assert.equal(check.name, "Check");
   assert.equal(publish.name, "Publish npm");
   assert.equal(release.name, "GitHub release");
   assert.equal(versionJob.needs, undefined);
   assert.deepEqual(verify.needs, ["version"]);
-  assert.deepEqual(check.needs, ["verify"]);
-  assert.deepEqual(publish.needs, ["verify", "check"]);
+  assert.deepEqual(publish.needs, ["verify"]);
   assert.deepEqual(release.needs, ["verify", "publish"]);
-  for (const job of [versionJob, verify, check]) {
+  for (const job of [versionJob, verify]) {
     assert.equal(job.if.replace(/\s+/g, " ").trim(), repositoryGuard);
   }
   // Unless publish is checked, the run skips npm, and the release job, which
   // needs the npm job, with it.
   assert.equal(publish.if, "${{ inputs.publish }}");
   assert.equal(release.if, undefined);
-
-  assert.equal(check.uses, "./.github/workflows/check.yml");
-  assert.deepEqual(check.permissions, { contents: "read" });
-  assert.equal(check.secrets, undefined);
 
   assert.equal(versionJob.steps[0].name, "Require a run on main");
   assert.deepEqual(versionJob.steps[0].env, { RUN_REF: "${{ github.ref }}" });
@@ -505,17 +492,15 @@ test("Release grants OIDC only to npm publication and repository writes only to 
   }
 });
 
-test("Check runs on pushes to main and as Release's called workflow in a group of its own", async () => {
+test("Check runs on pushes to main and is not a called workflow", async () => {
   const { workflow } = await workflowFile("check.yml");
   assert.equal(workflow.name, "Check");
   assert.ok(workflow.on.push.branches.includes("main"));
   for (const filter of ["branches-ignore", "paths", "paths-ignore"]) {
     assert.equal(workflow.on.push[filter], undefined, filter);
   }
-  assert.equal(workflow.on.workflow_call, null);
+  assert.equal(workflow.on.workflow_call, undefined);
   assert.deepEqual(workflow.permissions, { contents: "read" });
-  // A called workflow sees the caller's github context, so the group starts with
-  // Release, not Check, and a push to main can't cancel or replace Release's checks.
   assert.equal(
     workflow.concurrency.group,
     "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
