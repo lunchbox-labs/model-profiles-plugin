@@ -1,17 +1,19 @@
 name: Release
 # Run by hand on main. The run releases the version the OpenCode and Kilo
 # packages under packages/ share: it refuses a version that already has a tag
-# or an npm release of either, runs Check on the release commit, publishes the
-# verified tarballs to npm (OpenCode's, then Kilo's), then creates the
-# v<version> tag and a published GitHub release with the tarballs attached.
-# The private core in packages/core is bundled into both and never published.
-# Unless the publish input is checked, the run stops after Check and keeps the
-# verified tarballs only as the run's release artifact.
+# or an npm release of either, publishes the verified tarballs to npm
+# (OpenCode's, then Kilo's), then creates the v<version> tag and a published
+# GitHub release with the tarballs attached. The private core in packages/core
+# is bundled into both and never published.
+# Check is not part of the run: start Release once Check has passed on the
+# release commit's push to main. Unless the publish input is checked, the run
+# stops after Verify and keeps the verified tarballs only as the run's release
+# artifact.
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish to npm and create the tag and the GitHub release. Unchecked, the run only builds, checks and uploads the packages
+        description: Publish to npm and create the tag and the GitHub release. Unchecked, the run only builds and uploads the packages
         type: boolean
         default: false
       prerelease:
@@ -27,9 +29,7 @@ defaults:
   run:
     shell: bash
 
-# Keep this group apart from the called Check's, which is
-# "${{ github.workflow }}-<ref>" and so "Release-refs/heads/main" here: a
-# shared group would make the called Check wait for this run forever.
+# One release runs at a time, and a run in progress is never cancelled.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -97,7 +97,7 @@ jobs:
             echo "Commit \`$RELEASE_COMMIT\` on \`main\`, as a $kind."
             if [ "$PUBLISH" != true ]; then
               echo
-              echo "Build only: the run builds, checks and uploads this version's packages, then stops before npm, the tag and the GitHub release. To release it, run Release with publish checked."
+              echo "Build only: the run builds and uploads this version's packages, then stops before npm, the tag and the GitHub release. To release it, run Release with publish checked."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -186,8 +186,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       # Builds each host package's dist/, with the core bundled in, for the
-      # tarballs and tests the packed packages. The full checks run in the
-      # Check job against the same commit.
+      # tarballs and tests the packed packages.
       - name: Run package tests
         run: npm run test:package
       - name: Pack the verified build
@@ -204,21 +203,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  check:
-    name: Check
-    # Runs after Verify, so a refused version ends the run without running
-    # every check.
-    needs: [verify]
-    if: >-
-      github.repository == 'lunchbox-labs/model-profiles-plugin' &&
-      github.event_name == 'workflow_dispatch'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/check.yml
-
   publish:
     name: Publish npm
-    needs: [verify, check]
+    needs: [verify]
     if: ${{ inputs.publish }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

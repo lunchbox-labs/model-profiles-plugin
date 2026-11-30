@@ -39,12 +39,12 @@ The check in Verify covers only packages that are missing from npm. It can't tel
 ## Prepare and run a release
 
 1. Set one version in `packages/core/package.json`, `packages/opencode/package.json` and `packages/kilo/package.json`, and run `npm install` so `package-lock.json` matches. Use a non-placeholder semantic version that has no tag and isn't on npm for either host package yet: a stable version such as `1.2.3` for a release, or a pre-release version such as `1.2.3-beta.1` for a pre-release.
-2. Complete the required checks and review, and integrate the release commit into `main` through the repository's normal process.
+2. Complete the required checks and review, and integrate the release commit into `main` through the repository's normal process. Wait for the [Check workflow](https://github.com/lunchbox-labs/model-profiles-plugin/blob/main/.github/workflows/check.yml) to pass on that push to `main`: Release doesn't run Check itself.
 3. Open **Actions**, choose **Release**, and select **Run workflow** with `main` as the branch and **publish** checked. The run releases the commit at the head of `main` when it starts, so start it once the release commit is the latest commit there. Run it once per version.
 
 The run has two inputs:
 
-- **publish:** off by default. Unchecked, the run builds, checks and packs the release and keeps the tarballs only as the run's `release` artifact, then stops before npm, the tag and the GitHub release. It still stops at Verify when the version is already tagged or on npm. Check it to publish the official release.
+- **publish:** off by default. Unchecked, the run builds and packs the release and keeps the tarballs only as the run's `release` artifact, then stops before npm, the tag and the GitHub release. It still stops at Verify when the version is already tagged or on npm. Check it to publish the official release.
 - **prerelease:** publishes under npm's `next` tag instead of `latest`, and marks the GitHub release as a pre-release. A pre-release run needs a pre-release version, and a normal run a stable one, so `latest` never moves to a pre-release.
 
 The run's summary names the version as soon as the **Release version** job finishes, and links the release once the **GitHub release** job has published it. Don't push the tag or create the release by hand: Release refuses a version that is already tagged, and tags can't be moved or deleted.
@@ -52,8 +52,6 @@ The run's summary names the version as soon as the **Release version** job finis
 ## What the run does
 
 **Release version** stops a run started on any other branch, reads the version from the two host packages' `package.json` files and stops when they differ. **Verify** then requires the checked-out commit to match the run's commit, and stops before building when `v<version>` is already tagged, either package already has the version on npm, or either is not on npm at all (see [Bootstrap a new package name](#bootstrap-a-new-package-name)). It does not check trusted publishers. [validate-release.mjs](https://github.com/lunchbox-labs/model-profiles-plugin/blob/main/scripts/validate-release.mjs) also validates each package's identity, repository, registry, access and lockfile metadata, that the core is private at the release version, and that neither host package names the core in any dependency field. Verify runs `npm ci` and `npm run test:package`, packs the two packages and uploads the tarballs with SHA-256 checksums.
-
-**Check** runs the [Check workflow](https://github.com/lunchbox-labs/model-profiles-plugin/blob/main/.github/workflows/check.yml) on the release commit as part of the run, with every job it runs on a push to `main`. Its runs inside Release are grouped apart from Check's own runs, so a push to `main` during a release doesn't cancel them.
 
 **Publish npm** downloads the verified tarballs, checks their checksums and publishes them with scripts disabled, OpenCode's first. It does not rebuild the packages. **GitHub release** then creates the `v<version>` tag on the release commit and publishes a GitHub release for it with the same tarballs attached.
 
