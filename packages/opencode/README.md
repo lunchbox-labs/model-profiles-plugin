@@ -6,7 +6,7 @@ Requires OpenCode **2.4.3 or newer** in the 2.4 line. Version 1 requires OpenCod
 
 ## Install
 
-Add the package to `plugins` in `opencode.jsonc`. The one entry loads the server part, which sets agent models, and the TUI part, which adds the `/model-config` dialog and fallback toasts:
+Add the package to `plugins` in `opencode.jsonc`. The one entry loads the server part, which sets agent models, and the TUI part, which adds the `/model-config` dialog and toasts for problems:
 
 ```jsonc
 { "plugins": ["@lunchbox-labs/opencode-model-profiles"] }

@@ -4,7 +4,7 @@ Model Profiles resolves each agent's `modelRef` to a model from `models.jsonc`. 
 
 ## Install
 
-On OpenCode 2.4.3 or newer in the 2.4 line, add `@lunchbox-labs/opencode-model-profiles` to `plugins` in `opencode.jsonc`. The one entry loads both parts: the server part sets agent models, and the TUI part adds the `/model-config` dialog and fallback toasts.
+On OpenCode 2.4.3 or newer in the 2.4 line, add `@lunchbox-labs/opencode-model-profiles` to `plugins` in `opencode.jsonc`. The one entry loads both parts: the server part sets agent models, and the TUI part adds the `/model-config` dialog and toasts for problems.
 
 ```jsonc
 { "plugins": ["@lunchbox-labs/opencode-model-profiles"] }
