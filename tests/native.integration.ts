@@ -299,10 +299,10 @@ test(
     assert.ok(url !== undefined, `OpenCode did not start: ${logs}`);
     const base = url.replace(/\/$/, "");
 
-    async function api(
+    async function send(
       path: string,
       request: { method?: string; body?: unknown } = {},
-    ): Promise<unknown> {
+    ): Promise<{ ok: boolean; text: string }> {
       const response = await fetch(
         `${base}${path}?${new URLSearchParams({ "location[directory]": project }).toString()}`,
         {
@@ -322,8 +322,14 @@ test(
           cause: error,
         });
       });
-      const text = await response.text();
-      assert.ok(response.ok, `${path}: ${text}\n${logs}`);
+      return { ok: response.ok, text: await response.text() };
+    }
+    async function api(
+      path: string,
+      request: { method?: string; body?: unknown } = {},
+    ): Promise<unknown> {
+      const { ok, text } = await send(path, request);
+      assert.ok(ok, `${path}: ${text}\n${logs}`);
       return text === "" ? undefined : (JSON.parse(text) as unknown);
     }
     const rpc = async <Output>(
@@ -365,8 +371,26 @@ test(
       return value;
     }
 
+    // OpenCode answers requests while it is still activating a location's plugins, so the plugin's RPC is awaited.
+    // When it never appears, the failure shows what OpenCode says about its plugins and what the server printed.
+    const viewPath = "/api/rpc/model-profiles/view";
+    let answer = await send(viewPath, { body: { input: {} } });
+    for (let attempt = 0; attempt < 300 && !answer.ok; attempt += 1) {
+      t.signal.throwIfAborted();
+      await delay(100);
+      answer = await send(viewPath, { body: { input: {} } });
+    }
+    if (!answer.ok) {
+      const plugins = await send("/api/plugin").catch((error: unknown) => ({
+        ok: false,
+        text: String(error),
+      }));
+      assert.fail(
+        `The plugin's RPC never answered: ${answer.text}\nOpenCode's plugins: ${plugins.text}\nServer output:\n${logs}`,
+      );
+    }
     // Both parts load from one `plugins` entry; the RPC contract is the server part's.
-    const first = await rpc<NativeView>("view");
+    const first = (JSON.parse(answer.text) as { output: NativeView }).output;
     assert.equal(typeof first.report.configFile, "string");
     assert.equal(dirname(first.report.configFile), shared);
 

@@ -726,23 +726,6 @@ export function createServerPlugin(
         : { defaultProfile: inputs.loaded.document.defaultProfile }),
     });
 
-    for (const kind of ["context", "compaction", "generate"] as const) {
-      await context.session.hook(kind, (event) => {
-        try {
-          applyRefSettings(applied.settings.get(event.agent), event);
-        } catch {
-          // The request keeps the settings the host built.
-        }
-      });
-    }
-    await context.session.hook("title", (event) => {
-      try {
-        applyRefSettings(applied.settings.get("title"), event);
-      } catch {
-        // The request keeps the settings the host built.
-      }
-    });
-
     const watch = new AbortController();
     const stopped = (): boolean => watch.signal.aborted;
     /** Waits before the next subscription, or until the plugin is disposed. */
@@ -813,6 +796,8 @@ export function createServerPlugin(
       });
     };
 
+    // Registered before anything else: a TUI that opens /model-config while the plugin is still starting gets an
+    // answer instead of "RPC is unavailable".
     const rpc = await context.rpc.register(modelProfilesRpc, {
       view: async () => {
         if (watchStopped && !disposed) {
@@ -838,6 +823,23 @@ export function createServerPlugin(
       },
     });
     report.toTui = (notices) => rpc.events.emit("changed", { notices });
+    for (const kind of ["context", "compaction", "generate"] as const) {
+      await context.session.hook(kind, (event) => {
+        try {
+          applyRefSettings(applied.settings.get(event.agent), event);
+        } catch {
+          // The request keeps the settings the host built.
+        }
+      });
+    }
+    await context.session.hook("title", (event) => {
+      try {
+        applyRefSettings(applied.settings.get("title"), event);
+      } catch {
+        // The request keeps the settings the host built.
+      }
+    });
+
     // Watching starts before the transform is registered, so the events the host publishes when activation ends,
     // once its own config has registered behind this plugin, are not missed.
     startWatching();
