@@ -1,6 +1,6 @@
 # Fallbacks
 
-Fallbacks work the same on OpenCode and Kilo. This page says OpenCode; on Kilo, read Kilo and its directories.
+This page describes the OpenCode package; [Fallbacks on Kilo](Usage#fallbacks-on-kilo) covers Kilo CLI, which saves availability between starts and moves prompts off unavailable models.
 
 ## Configuration problems
 
@@ -8,14 +8,14 @@ Problems in the configuration never stop OpenCode. A missing or unparsable `mode
 
 ## Unavailable models
 
-A ref whose model no connected provider offers falls back too, to the model OpenCode would use without the ref: the agent's own `model`, a subagent's parent model, else OpenCode's default.
+A ref whose model OpenCode does not offer is left unapplied: the agent keeps the model it would have without the ref, its own `model` or else whatever OpenCode chooses for the session. A ref that names a variant its model does not offer still applies, with the model's default variant.
 
-The plugin applies refs before OpenCode loads providers, so it saves which models were available in OpenCode's state directory and leaves unavailable refs out from the next start. It saves them separately for each provider setup (the `provider` config, the providers `auth.json` holds credentials for, and which of the environment variables providers connect with are set, as OpenCode's cached models.dev catalog lists them), so processes started from different environments on one project don't undo each other's. On Kilo the setup also includes the Kilo organization in use, so switching organizations doesn't reuse another one's availability. The eight most recently used setups are kept per project.
+The plugin checks refs against the models OpenCode lists, and checks again when that list or OpenCode's config changes, so a ref starts to apply when its provider connects and stops when the provider goes away, without a restart. While OpenCode lists no models at all, as before any provider has connected, nothing is known to be missing and every ref is applied.
 
-Until it has checked once, prompts to such a model are moved to the fallback, with the agent's own `temperature` and `top_p` but still the ref's `options` until the reload leaves the ref out, and once no session is busy and no terminal is open the plugin reloads the project, which restarts its MCP and LSP servers. It tries again whenever a session goes idle or a terminal exits or closes, shows a warning toast while an open terminal holds the reload back, and stops after three reloads OpenCode refuses.
+If the plugin cannot follow OpenCode's changes any longer (its event subscription failed three times in a row), it says so as a problem of its own. Refs then stay as they were until `/model-config` is opened, which checks them and starts following changes again.
 
-That covers built-in agents such as `compaction` and `title` that never receive a prompt of their own; in the first process that meets a broken ref they, and commands that name the agent, can still fail until that reload. A prompt that reuses a ref's unavailable model after the ref is fixed falls back too, while a model you set yourself, on an agent without a ref or as the top-level `model`, is left as OpenCode would use it, even one a ref used before. If a provider connects after the last check, its refs apply again after the first reload.
+OpenCode 2 chooses each session's model itself, so the plugin does not move a prompt from one model to another. A session that was started on a ref's model keeps that model when the ref changes or its provider disconnects, and OpenCode reports the model as unavailable if it is.
 
 ## Toasts and logs
 
-The TUI shows a warning toast with the first new problem and how many more there are. A problem is toasted once per launch, and again after it changes; `/model-config` lists all current ones. The server plugin also toasts a prompt that runs on another model because of a ref, once per process, so clients without the TUI plugin that show the host's toasts see it too. It is also logged as a warning, the only trace in `opencode run` or `kilo run` (see `--print-logs`).
+The TUI shows a warning toast with the first new problem and how many more there are. A problem is toasted once per launch, and again after it went away and came back; `/model-config` lists all current ones. The server part logs each problem as a warning in OpenCode's server log when the set of problems changes, which is the only trace for a client without the TUI part, such as `opencode run`.

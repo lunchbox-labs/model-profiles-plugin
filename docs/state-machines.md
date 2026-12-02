@@ -1,14 +1,234 @@
 # State machines
 
-This document describes the state Model Profiles keeps across hooks, events and reloads. Update it in the same PR as any change to these states, their triggers or their exits, following the [state machine conventions](https://github.com/lunchbox-labs/.github/blob/main/agent-guidance/state-machines.md), and cover each transition you add or change in the tests under `packages/*/tests`. Known bugs belong in issues, not here.
+This document describes the state Model Profiles keeps across hooks, events, rebuilds and reloads. Update it in the same PR as any change to these states, their triggers or their exits, following the [state machine conventions](https://github.com/lunchbox-labs/.github/blob/main/agent-guidance/state-machines.md), and cover each transition you add or change in the tests under `packages/*/tests`. Known bugs belong in issues, not here.
 
-The server plugin's factory runs once per instance load, so closure state is rebuilt on every reload. The core holds every machine below, and each host package runs it with its own `Host` profile, so OpenCode and Kilo processes run the same machines over separate directories and variables. Each host package's build inlines the core into one chunk that both its server and TUI entries import, so module-level state such as `availability`, `refModels`, `reloadedFor`, `toastedFallbacks` and `stateFallbacks` has one copy per process. This document uses OpenCode's names; [Host paths](#host-paths) gives Kilo's.
+The core holds every machine below. Profile selection is shared. The rest belongs to one of the two adapters, since the plugin APIs keep state in different places: [OpenCode 2 plugin API](#opencode-2-plugin-api), which the OpenCode package runs, and [OpenCode 1 plugin API](#opencode-1-plugin-api), which the Kilo package runs. Each host package's build inlines the shared core and its own adapter into one chunk that both its server and TUI entries import. [Host paths](#host-paths) gives each host's directories and variables.
 
-Module-level state and files in the state directory survive reloads; files are also shared with other processes of the same host.
+Files in the state directory survive restarts and are shared with other processes of the same host.
 
-## Fallback and reload controller
+## Profile selection
 
-The server plugin in `packages/core/src/server.ts` keeps `applied`, what its config hook applied (assignments, `handSetModels`, `configuredModel`, `configuredProviders`), and passes a getter for it to `createFallbacks`, which keeps per-instance closure state:
+Whenever an adapter resolves refs, it reads the profile variable (`OPENCODE_MODEL_PROFILE` or `KILO_MODEL_PROFILE`) through `processProfile` and the saved selection through `readSavedSelection` (`loadProfileInputs` in `packages/core/src/apply.ts`), and `selectProfile` in `packages/core/src/resolution.ts` picks the variable, then the saved selection, then `defaultProfile`, else no profile (defaults only). Unknown profiles are skipped with a notice. Each ref then resolves from the selected profile, then the defaults.
+
+The saved selection is `<state>/model-profiles/worktrees/<hash of worktree>.json`, written by `saveSelection` through a temporary file and rename, and removed by `clearSelection` for "Follow defaultProfile", which the dialog offers only when `defaultProfile` is set and a choice is saved. Reading an invalid or unreadable file adds a notice. Who writes it, and when a saved choice takes effect, depends on the API:
+
+- OpenCode 2: the server plugin writes it in its `select` RPC method and applies it in the same call, through the [refresh](#refresh). A write error is returned to the TUI, which toasts it; nothing changes.
+- OpenCode 1: the TUI plugin writes it, and the choice stays pending until the next instance load, whichever reload causes it (see [/model-config dialog and pick](#model-config-dialog-and-pick-opencode-1)).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Absent
+    Absent --> Saved: pick a profile or Defaults only
+    Saved --> Saved: pick again
+    Saved --> Absent: Follow defaultProfile, when defaultProfile is set
+    Absent --> Invalid: file corrupted outside the plugin
+    Saved --> Invalid: file corrupted outside the plugin
+    Invalid --> Saved: pick
+    Absent --> Unreadable: permission or read error
+    Saved --> Unreadable: permission or read error
+    Unreadable --> Saved: pick, when writable
+```
+
+## OpenCode 2 plugin API
+
+`packages/core/src/v2` runs in two processes that share no memory: the server plugin in OpenCode's server, once per location, and the TUI plugin in each terminal client. All state below is closure state of one `setup` call, rebuilt when OpenCode sets the plugin up again, and nothing but the saved selection is written to disk. The tests are `packages/opencode/tests/server.test.ts` and `tui.test.ts`.
+
+### Applied refs
+
+`createServerPlugin` in `packages/core/src/v2/server.ts` keeps `inputs` (models.jsonc, the saved selection and the profile variable, as last read), `available` (the models OpenCode last listed, with their variants) and `applied` (the report and each agent's ref settings from the last run of the transform).
+
+- Setup reads `inputs` and `available`, registers the session hooks and the RPC contract, and registers the agent transform last. `applied` starts as "nothing applied" and stays so until OpenCode first builds its agents.
+- OpenCode runs the transform on every rebuild of its agents: its own config and agent-file reloads, and the plugin's `ctx.agent.reload()`. Each run takes `request.body.modelRef` off every agent, resolves the refs from `inputs`, sets `agent.model` for each ref whose model is in `available`, and replaces `applied`. The transform is synchronous and reads no file.
+- `available` is unknown while OpenCode lists no models, and every ref is then applied. A list error keeps the previous `available` and is logged.
+- A ref whose model is not in `available` is not applied and gets a notice. A ref whose variant its model does not offer is applied without the variant, with a notice. A `builtins` entry for an agent the editor does not hold is skipped with a notice, so the plugin never creates an agent.
+- If resolving throws, the transform catches it: nothing is applied, a notice says so, and `modelRef` is still taken off where the editor allows. The next rebuild runs the transform afresh. The transform never throws, because OpenCode detaches everything the plugin registered when one does.
+- The session hooks read `applied.settings`: a request by an agent on its applied ref's model gets the ref's `temperature`, `top_p` and options; any other request is left alone. A hook that throws internally leaves the request as OpenCode built it.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NothingApplied: setup
+    NothingApplied --> Applied: OpenCode builds its agents
+    Applied --> Applied: rebuild, refs resolved again from the current inputs
+    Applied --> Failed: resolving throws, notice
+    NothingApplied --> Failed: resolving throws, notice
+    Failed --> Applied: next rebuild
+    Failed --> Failed: next rebuild throws again
+    Applied --> [*]: plugin disposed
+    Failed --> [*]: plugin disposed
+    NothingApplied --> [*]: plugin disposed
+```
+
+Availability, which is part of the inputs' signature:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Unknown: OpenCode lists no models, every ref applies
+    [*] --> Known: OpenCode lists models
+    Unknown --> Known: refresh lists models
+    Known --> Known: refresh lists models, or a list error keeps the last list
+    Known --> Unknown: refresh lists none
+    Unknown --> Unknown: list error or still none
+```
+
+### Refresh
+
+`refresh` re-reads `inputs` and `available` and, when their signature differs from the applied one, stores them and awaits `ctx.agent.reload()`, which makes OpenCode run the transform again. `refreshing` holds the pass in flight and `refreshRequested` whether another was asked for meanwhile, so passes never overlap and any number of requests during one share a single further pass.
+
+- Triggers: a `model.updated` or `config.updated` event for this location, each new event subscription after a failure, the `view` RPC method (the TUI starting or opening `/model-config`) and the `select` RPC method after it wrote the selection.
+- An unchanged signature reloads nothing, so repeated events cost one read each and no rebuild.
+- A read or reload error is logged and leaves the last inputs applied; the next trigger tries again. A models file that cannot be parsed is not an error here: it is a loaded state with notices.
+- After `refresh`, the RPC methods await `ctx.agent.list()` so that `applied` reflects the new inputs before they answer.
+- Once the plugin is disposed, a pass in flight stops before storing or reloading and no further pass starts.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Reading: event, resubscription, view or select
+    Reading --> Reading: requests during the pass, one more pass
+    Reading --> Idle: unchanged, nothing reloaded
+    Reading --> Reloading: inputs or availability changed
+    Reloading --> Idle: agents reloaded, transform ran
+    Reloading --> Reading: a request arrived during the pass
+    Reading --> Idle: read error, logged, last inputs stay
+    Reloading --> Idle: reload error, logged
+    Idle --> [*]: plugin disposed
+    Reading --> [*]: plugin disposed
+    Reloading --> [*]: plugin disposed
+```
+
+### Event watcher
+
+`watchChanges` subscribes to OpenCode's `model.updated` and `config.updated` events and calls `refresh` for each one that has no location or this plugin's location. `watchStopped` records that it gave up.
+
+- A stream that throws or ends is logged and, after `watchRetryDelay` (1 s), subscribed to again, followed by a refresh for whatever changed meanwhile. An event that arrives resets the failure count.
+- After `watchAttemptLimit` (3) failures in a row the loop exits and sets `watchStopped`, which adds a notice saying that refs may be out of date and that `/model-config` checks them. It is announced like any other problem.
+- The `view` RPC method starts the loop again when `watchStopped` is set, and clears it, so the notice goes away with the next announcement.
+- Disposing the plugin aborts the subscription and the retry delay.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Watching: setup
+    Watching --> Watching: event for this location, refresh
+    Watching --> Retrying: stream throws or ends
+    Retrying --> Watching: delay over, subscribed, refresh
+    Retrying --> Retrying: subscription fails again, fewer than three in a row
+    Retrying --> Stopped: third failure in a row, notice
+    Stopped --> Watching: view RPC, notice cleared
+    Watching --> [*]: plugin disposed
+    Retrying --> [*]: plugin disposed
+    Stopped --> [*]: plugin disposed
+```
+
+### Problem announcements
+
+`announce` runs after every transform run and when the watcher stops. `logged` and `told` hold the notice lists last written to the server log and last emitted to the TUI as the RPC event `changed`; both start as the empty list, so a start without problems announces nothing.
+
+- A notice list equal to `logged` is not logged again, and one equal to `told` is not emitted again, so replays of the transform with the same result are silent.
+- A failed emit is logged and leaves `told` as it was, so the next announcement sends the list again. Until then the TUI still gets the problems from the `view` method whenever `/model-config` opens.
+- Nothing is announced after the plugin is disposed.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Told: setup, no problems
+    Told --> Told: same problems again
+    Told --> Told: problems changed, logged and emitted
+    Told --> Untold: problems changed, emit failed, logged
+    Untold --> Told: next announcement, emit ok
+    Untold --> Untold: next announcement, emit failed
+    Told --> [*]: plugin disposed
+    Untold --> [*]: plugin disposed
+```
+
+### TUI notices
+
+`registerModelConfig` in `packages/core/src/v2/tui.ts` keeps `shownNotices`, the problems the user has been shown. A list of problems reaches the TUI four ways: the `view` read at setup, a `changed` event for this location, the `view` read when `/model-config` opens and the answer to a pick. Each replaces `shownNotices`. The first, second and fourth toast the problems the previous list did not have; the dialog lists them all itself. A problem that goes away and comes back is new again.
+
+- The subscription to `changed` is made at setup. If it throws, it is tried again each time `/model-config` is asked for, and until then the dialog still shows the current problems.
+- A failed `view` read at setup shows nothing; `/model-config` reports the server as unreachable when asked.
+- Disposing the plugin unsubscribes, and later events toast nothing.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Subscribed: setup
+    [*] --> Unsubscribed: setup, subscribing throws
+    Unsubscribed --> Subscribed: /model-config asked for, subscribing works
+    Unsubscribed --> Unsubscribed: /model-config asked for, subscribing throws
+    Subscribed --> Subscribed: changed event, new problems toasted
+    Subscribed --> [*]: plugin disposed
+    Unsubscribed --> [*]: plugin disposed
+```
+
+### /model-config flow
+
+One flow runs at a time: `flow` is a revision that each open increments, and every step checks it and `disposed` before acting, so a slower earlier open, or one in progress when the plugin is disposed, opens nothing.
+
+- Open calls the `view` RPC method. If the call throws or its answer cannot be read, a warning toast names the reason and the config key to check, and the flow ends.
+- The list, a ref's details and a value are OpenCode dialogs. OpenCode shows one dialog at a time and resolves a select dialog with nothing both when the user presses Escape and when another dialog replaces it. The flow cannot tell these apart, and opening its own dialog again would close the other one, so either ends the whole flow. Going back is explicit: the **← Back** row from a ref's details, and Enter from a value.
+- A value is shown by the [value view](#value-view). When there is no viewer or it fails to load, the value is toasted and the flow continues at the row it came from.
+- A profile, Defaults only or Follow defaultProfile row ends the flow and calls the `select` RPC method. Its answer is toasted: the profile in use with any new problems, that the choice is saved while the profile variable still applies to this server, or why it could not be saved (the server's error, a call that threw, or an unreadable answer). A failed pick changes nothing; the user picks again.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Closed
+    Closed --> Reading: /model-config
+    Reading --> Closed: view call fails or cannot be read, warning toast
+    Reading --> Closed: a newer flow started, or plugin disposed
+    Reading --> List: view read
+    List --> RefDetails: ref row
+    RefDetails --> List: Back row
+    RefDetails --> Value: detail row with a value
+    List --> Value: fallback row
+    Value --> RefDetails: Enter, from a detail
+    Value --> List: Enter, from a fallback
+    Value --> RefDetails: viewer missing or failed, value toasted, from a detail
+    Value --> List: viewer missing or failed, value toasted, from a fallback
+    List --> Picking: profile, Defaults only or Follow defaultProfile
+    Picking --> Closed: saved and applied, "Using" toast
+    Picking --> Closed: saved, profile variable still applies, toast
+    Picking --> Closed: not saved, warning toast
+    List --> Closed: Escape or replaced by another dialog
+    RefDetails --> Closed: Escape or replaced by another dialog
+    Value --> Closed: Escape or replaced by another dialog
+    List --> Closed: plugin disposed
+    RefDetails --> Closed: plugin disposed
+    Value --> Closed: plugin disposed
+    Picking --> Closed: plugin disposed, no toast
+```
+
+### Value view
+
+`createValueViewer` in `packages/core/src/v2/value-view.ts` builds a scrollbox with a delayed focus and a resize listener; the host package loads OpenTUI for it lazily. `shownValue` in the TUI plugin is the view on screen. One keymap layer in the dialog's `modal` mode carries Enter, Page Up, Page Down, Home and End; its commands are enabled only while `shownValue` is set, so in every other dialog those keys stay OpenCode's.
+
+- Showing a value sets `shownValue` and hands the view to `ui.dialog.show`. Closing the dialog, by Enter, Escape or replacement, clears `shownValue`; OpenCode then destroys the view, which removes its listener and timer.
+- A loader that throws returns "failed" to the flow, which toasts the value instead.
+- Disposing the plugin while a value is shown destroys the view itself. `dispose` is safe to call again and after OpenCode destroyed the view.
+
+```mermaid
+stateDiagram-v2
+    [*] --> None
+    None --> Loading: detail or fallback row chosen
+    Loading --> None: load fails, value toasted
+    Loading --> None: plugin disposed, view destroyed unseen
+    Loading --> Shown: view handed to the dialog
+    Shown --> None: Enter, Escape or replaced, OpenCode destroys the view
+    Shown --> [*]: plugin disposed, plugin destroys the view
+    None --> [*]: plugin disposed
+```
+
+### Error containment
+
+- The transform and the session hooks are wrapped whole, so a failure leaves OpenCode's own agents and request settings in place.
+- The RPC methods never throw: `view` always answers with the current view, and `select` answers with `error` set.
+- Background work (`refresh`, `announce`, the watcher) reports its own failures to the server log and ends in a rejection handler. If the watcher loop itself throws, it logs and sets `watchStopped`, the same exit as repeated stream failures.
+- In the TUI every RPC call is awaited inside a `try`, and the command's handler ends in a rejection handler.
+
+## OpenCode 1 plugin API
+
+`packages/core/src/v1` runs these machines in Kilo CLI. The server plugin's factory runs once per instance load, so closure state is rebuilt on every reload. Module-level state such as `availability`, `refModels`, `reloadedFor`, `toastedFallbacks` and `stateFallbacks` has one copy per process and survives reloads. The tests are `packages/kilo/tests/v1-adapter.test.ts`, `v1-model-details.test.ts` and `kilo-compatibility.test.ts`; the first two run the adapter with the plain host profile in `packages/kilo/tests/plain-host/`, whose variables are named `OPENCODE_*` where this section says `KILO_*`.
+
+### Fallback and reload controller
+
+The server plugin in `packages/core/src/v1/server.ts` keeps `applied`, what its config hook applied (assignments, `handSetModels`, `configuredModel`, `configuredProviders`), and passes a getter for it to `createFallbacks`, which keeps per-instance closure state:
 
 - `checkedOnce`: whether the first-event availability check was scheduled.
 - `firstCheckPending`: that check has not settled yet.
@@ -55,11 +275,11 @@ stateDiagram-v2
     GaveUp --> [*]: another reload builds a new instance
 ```
 
-## Availability cache
+### Availability cache
 
-`packages/core/src/fallback.ts` keeps availability in memory (`availability`, keyed by directory and provider setup) and in `<state>/model-profiles/available/<hash of directory>-<provider setup>.json`, one file for each provider setup a directory was checked with.
+`packages/core/src/v1/fallback.ts` keeps availability in memory (`availability`, keyed by directory and provider setup) and in `<state>/model-profiles/available/<hash of directory>-<provider setup>.json`, one file for each provider setup a directory was checked with.
 
-The provider setup key comes from `providerSetupKey`, which the config hook runs on each load. It is a short hash of the `provider` config (ids, listed models, `whitelist` and `blacklist`), `enabled_providers` and `disabled_providers`, the provider ids in the host's `<XDG_DATA_HOME or ~/.local/share>/<host>/auth.json`, never the credentials under them, and the names of the set, non-empty environment variables providers connect with. Those names are the `env` lists in the host's cached models.dev catalog (`OPENCODE_MODELS_PATH`, else `<XDG_CACHE_HOME or ~/.cache>/<host>/models.json` for the default source, or `models-<sha1 of the URL>.json` when `OPENCODE_MODELS_URL` names another), plus the variables the host's own provider loaders read (the core's `loaderVariables` and the profile's). The profile's `providerSetup` adds host facts that decide which providers connect, such as Kilo's organization. Without a readable catalog, names that match `credentialLikeVariable` count instead. The profile variable (`OPENCODE_MODEL_PROFILE`) never counts. A missing or unreadable `auth.json` counts as no providers. The key changes when any of these do, including once when the catalog is first cached, and that setup then starts from Unknown.
+The provider setup key comes from `providerSetupKey`, which the config hook runs on each load. It is a short hash of the `provider` config (ids, listed models, `whitelist` and `blacklist`), `enabled_providers` and `disabled_providers`, the provider ids in the host's `<XDG_DATA_HOME or ~/.local/share>/<host>/auth.json`, never the credentials under them, and the names of the set, non-empty environment variables providers connect with. Those names are the `env` lists in the host's cached models.dev catalog (`KILO_MODELS_PATH`, else `<XDG_CACHE_HOME or ~/.cache>/<host>/models.json` for the default source, or `models-<sha1 of the URL>.json` when `KILO_MODELS_URL` names another), plus the variables the host's own provider loaders read (the core's `loaderVariables` and the profile's). The profile's `providerSetup` adds host facts that decide which providers connect, such as Kilo's organization. Without a readable catalog, names that match `credentialLikeVariable` count instead. The profile variable (`KILO_MODEL_PROFILE`) never counts. A missing or unreadable `auth.json` counts as no providers. The key changes when any of these do, including once when the catalog is first cached, and that setup then starts from Unknown.
 
 - `knownAvailableModels` reads memory for the current setup first. When memory is empty, the config hook loads a valid file for that setup into memory and refreshes the file's modification time, else it returns unknown, in which case every ref is applied. On that miss it adds the ref models saved in the directory's other setup files to `refModels`, so a changed setup key doesn't forget them; their models are never read.
 - `rememberAvailableModels` runs on every successful check for which the config hook set a provider setup, and always replaces memory. It writes the file through a temporary file and rename when memory was empty, the availability key changed or the ref-model set grew. Before writing it merges the ref models already in the file. After writing it deletes the pre-0.1.3 `<hash of directory>.json`, whose ref models it has merged and whose models it ignores, and prunes the directory's other setup files to the seven most recently written or loaded, so eight remain with the current one. Write, delete and prune errors are ignored. Pruning removes only files; a process that already holds the setup in memory keeps it and writes the file again on its next change.
@@ -77,13 +297,13 @@ stateDiagram-v2
 
 The pre-0.1.3 file is a separate, one-way machine: it is read for its ref models and deleted on the first write of any setup for that directory. Version 0.1.3 never writes it; one that an older process writes again is merged and deleted on the next write.
 
-## Ref-model registry
+### Ref-model registry
 
-`refModels` in `packages/core/src/fallback.ts` holds every model an applied ref put on an agent. Each successful check adds the models of the current applied assignments, and it is saved with availability. Loading a setup's file adds that file's ref models, a config hook that finds no file for its setup adds those of the directory's other setup files, and the first write after an upgrade adds the pre-0.1.3 file's. In memory it only grows. A write merges the ref models already in the file, so a file only loses them when it is pruned. `checkMessage` reroutes a prompt off a model in this set when the model is unavailable and the host took it from the agent or session, except when the agent has no applied ref and the model is the one it sets by hand (`handSetModels`, else the top-level `model`) and none of its refs names it, which is left as the host would use it.
+`refModels` in `packages/core/src/v1/fallback.ts` holds every model an applied ref put on an agent. Each successful check adds the models of the current applied assignments, and it is saved with availability. Loading a setup's file adds that file's ref models, a config hook that finds no file for its setup adds those of the directory's other setup files, and the first write after an upgrade adds the pre-0.1.3 file's. In memory it only grows. A write merges the ref models already in the file, so a file only loses them when it is pruned. `checkMessage` reroutes a prompt off a model in this set when the model is unavailable and the host took it from the agent or session, except when the agent has no applied ref and the model is the one it sets by hand (`handSetModels`, else the top-level `model`) and none of its refs names it, which is left as the host would use it.
 
-## Fallback toasts
+### Fallback toasts
 
-`reportFallback` in `packages/core/src/server.ts` toasts a message through `client.tui.showToast` and logs it as a warning, once per process for each directory and message, using `toastedFallbacks`. A rejected toast or log call is ignored, so it never fails a prompt or a reload attempt, and the message is not toasted again: the log line still records it if the toast fails, and if both fail, nothing does. This is an exception to retrying a cached failure: `showToast` only posts to the host's event bus, so a resolved call doesn't prove the toast was seen, and a rejection can arrive after the toast was delivered, so retrying risks the duplicate that `toastedFallbacks` exists to prevent. It runs when `checkMessage` moves a prompt to a fallback model, when a prompt runs on another model because its agent's ref was left out as unavailable, and for the reload controller's waiting and give-up notices.
+`reportFallback` in `packages/core/src/v1/server.ts` toasts a message through `client.tui.showToast` and logs it as a warning, once per process for each directory and message, using `toastedFallbacks`. A rejected toast or log call is ignored, so it never fails a prompt or a reload attempt, and the message is not toasted again: the log line still records it if the toast fails, and if both fail, nothing does. This is an exception to retrying a cached failure: `showToast` only posts to the host's event bus, so a resolved call doesn't prove the toast was seen, and a rejection can arrive after the toast was delivered, so retrying risks the duplicate that `toastedFallbacks` exists to prevent. It runs when `checkMessage` moves a prompt to a fallback model, when a prompt runs on another model because its agent's ref was left out as unavailable, and for the reload controller's waiting and give-up notices.
 
 ```mermaid
 stateDiagram-v2
@@ -93,29 +313,9 @@ stateDiagram-v2
     Shown --> [*]: process exits
 ```
 
-## Profile selection
+### TUI notices and provider poll (OpenCode 1)
 
-On every config hook, `resolveModelProfiles` in `packages/core/src/apply.ts` reads `OPENCODE_MODEL_PROFILE` through `processProfile` and the saved selection through `readSavedSelection`, and `selectProfile` in `packages/core/src/resolution.ts` picks the variable, then the saved selection, then `defaultProfile`, else no profile (defaults only). Unknown profiles are skipped with a notice. Each ref then resolves from the selected profile, then the defaults.
-
-The saved selection is `<state>/model-profiles/worktrees/<hash of worktree>.json`. Only the TUI writes it: `saveSelection` through a temporary file and rename, and `clearSelection` for "Follow defaultProfile", which the dialog offers only when `defaultProfile` is set and a choice is saved. The server config hook and the TUI dialog read it. Reading an invalid or unreadable file adds a notice. A saved choice stays pending until the next instance load, whichever reload causes it.
-
-```mermaid
-stateDiagram-v2
-    [*] --> Absent
-    Absent --> Saved: pick a profile or Defaults only
-    Saved --> Saved: pick again
-    Saved --> Absent: Follow defaultProfile, when defaultProfile is set
-    Absent --> Invalid: file corrupted outside the plugin
-    Saved --> Invalid: file corrupted outside the plugin
-    Invalid --> Saved: pick
-    Absent --> Unreadable: permission or read error
-    Saved --> Unreadable: permission or read error
-    Unreadable --> Saved: pick, when writable
-```
-
-## TUI notices and provider poll
-
-`registerModelConfig` in `packages/core/src/tui.ts`:
+`registerModelConfig` in `packages/core/src/v1/tui.ts`:
 
 - `readApplied` chains reads through `reading` so they never overlap. Each successful read replaces `shownNotices` with the current notices and returns the ones the previous successful read did not have; a failed read leaves `shownNotices` as it was. `announceFallbacks` and a pick's reload toast those new notices. Opening `/model-config` also reads, so notices it shows count as shown and are not toasted later. A notice that goes away and comes back is new again.
 - The TUI words its unavailable-model notices the same way as the server's, so a notice the server reports after its own reload is not toasted twice.
@@ -133,11 +333,11 @@ stateDiagram-v2
     Watching --> [*]: lifecycle dispose
 ```
 
-## /model-config dialog and pick
+### /model-config dialog and pick (OpenCode 1)
 
-In `packages/core/src/tui.ts`, a notice row toasts its full text and keeps the dialog open. A ref row opens its provider, model, agents, source, status and configured parameters. Selecting a detail opens its full value. Back or Escape returns from the ref to the selected row in the list; dismissing a value returns to its selected detail. Dismissing the main list closes it. `viewRevision` invalidates callbacks from replaced views, pending opens and queued returns when a new view opens or the plugin is disposed. A queued return also checks that the client and project still match and another dialog has not opened. A profile, Defaults only or Follow defaultProfile row closes the dialog and runs `choose`:
+In `packages/core/src/v1/tui.ts`, a notice row toasts its full text and keeps the dialog open. A ref row opens its provider, model, agents, source, status and configured parameters. Selecting a detail opens its full value. Back or Escape returns from the ref to the selected row in the list; dismissing a value returns to its selected detail. Dismissing the main list closes it. `viewRevision` invalidates callbacks from replaced views, pending opens and queued returns when a new view opens or the plugin is disposed. A queued return also checks that the client and project still match and another dialog has not opened. A profile, Defaults only or Follow defaultProfile row closes the dialog and runs `choose`, which writes the saved selection itself:
 
-- `choose` saves or clears the selection, toasting and stopping on an error. With `OPENCODE_MODEL_PROFILE` set it toasts that the variable still applies to this process and stops. Otherwise it calls `reload`, and toasts that the choice applies on the next reload if `reload` throws.
+- `choose` saves or clears the selection, toasting and stopping on an error. With `KILO_MODEL_PROFILE` set it toasts that the variable still applies to this process and stops. Otherwise it calls `reload`, and toasts that the choice applies on the next reload if `reload` throws.
 - `reload` clears any pending pick, so the newest pick wins, and asks `reloadBlocker`, which reads `session.status` and then `pty.list`. A status or terminal-list error toasts a warning that the choice applies on the next reload, and stops. A busy session or an open terminal makes the pick pending, with an info toast that says what it waits for. Otherwise `disposeFor` increments `reloadsInFlight`, disposes the instance and decrements it. On a dispose error it toasts a warning that the choice applies on the next reload. After a successful dispose it reads the report again and toasts the profile in use with any new notices, or "Saved" when no report comes back.
 
 ```mermaid
@@ -157,8 +357,8 @@ stateDiagram-v2
     FullValue --> Closed: plugin disposed or context changes
     Open --> Closed: dismissed
     Open --> Saving: profile, Defaults only or Follow defaultProfile
-    Saving --> Closed: save error or OPENCODE_MODEL_PROFILE set, toast
-    Saving --> BlockerCheck: saved, OPENCODE_MODEL_PROFILE unset
+    Saving --> Closed: save error or KILO_MODEL_PROFILE set, toast
+    Saving --> BlockerCheck: saved, KILO_MODEL_PROFILE unset
     BlockerCheck --> Closed: status or terminal-list error, toast
     BlockerCheck --> Pending: busy session or open terminal, toast
     BlockerCheck --> Disposing: all sessions idle and no terminal open
@@ -167,9 +367,9 @@ stateDiagram-v2
     Pending --> Closed: pending pick applied or replaced
 ```
 
-The TUI adapter loads its host's OpenTUI runtime for full values. The core's `createValueViewer` in `packages/core/src/value-view.ts` owns a scrollbox, a delayed focus, a resize listener and a focused keymap layer. A value stays scrollable after terminal resizes. Destroying the view or aborting the host lifecycle cancels focus, removes the listener and keymap layer, and destroys its renderables. A failed lazy load returns to the selected detail with a warning and can be retried; closing or replacing its loading view invalidates the result. Selection callbacks check their view revision, client, project and disposal state before acting. A pending initial open also yields to any newer dialog.
+The TUI adapter loads its host's OpenTUI runtime for full values. The core's `createValueViewer` in `packages/core/src/v1/value-view.ts` owns a scrollbox, a delayed focus, a resize listener and a focused keymap layer. A value stays scrollable after terminal resizes. Destroying the view or aborting the host lifecycle cancels focus, removes the listener and keymap layer, and destroys its renderables. A failed lazy load returns to the selected detail with a warning and can be retried; closing or replacing its loading view invalidates the result. Selection callbacks check their view revision, client, project and disposal state before acting. A pending initial open also yields to any newer dialog.
 
-## Pending pick
+### Pending pick
 
 `pendingPick` in `registerModelConfig` holds the label of a pick that a busy session or an open terminal held back. `applyingPendingPick` and `pendingPickRetryRequested` keep its retries from overlapping.
 
@@ -195,7 +395,7 @@ stateDiagram-v2
     Waiting --> [*]: lifecycle dispose, the saved selection applies at the next load
 ```
 
-## Event ordering and error containment
+### Event ordering and error containment (OpenCode 1)
 
 - The server `event` hook is synchronous. The first check and every reload attempt are deferred with `setTimeout(0)`, so they run after the event that triggered them, and each ends in `.catch` or a rejection handler. Attempts never overlap; a trigger during one is folded into at most one rerun.
 - The first-event check and a `chat.message` check can overlap; whichever finishes last sets memory and `lastAvailable`, so the order matters only if the two provider lists differ.
@@ -203,20 +403,21 @@ stateDiagram-v2
 
 ## Host paths
 
-Each host package keeps its own files and reads only its own variables; neither reads, moves or imports the other host's.
+Each host package keeps its own files and reads only its own variables; neither reads, moves or imports the other host's. The catalog rows apply only to the OpenCode 1 adapter, which Kilo runs: the OpenCode 2 adapter reads no catalog and no `auth.json`.
 
-|                                   | OpenCode                                                                   | Kilo                                                |
-| --------------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------- |
-| `<host>` directory name           | `opencode`                                                                 | `kilo`                                              |
-| Profile variable                  | `OPENCODE_MODEL_PROFILE`                                                   | `KILO_MODEL_PROFILE`                                |
-| Config directory override         | `OPENCODE_CONFIG_DIR`                                                      | `KILO_CONFIG_DIR`                                   |
-| Catalog file override             | `OPENCODE_MODELS_PATH`                                                     | `KILO_MODELS_PATH`                                  |
-| Catalog source                    | `OPENCODE_MODELS_URL`, default `https://models.opencode.ai`                | `KILO_MODELS_URL`, default `https://models.dev`     |
-| Catalog cache file                | `models.json` for the default source, else `models-<sha1 of the URL>.json` | as OpenCode's                                       |
-| Line breaks in home and XDG paths | kept                                                                       | dropped                                             |
-| State directory                   | `<XDG_STATE_HOME or ~/.local/state>/opencode`                              | as OpenCode's, or the data-directory fallback below |
+|                                   | OpenCode                                      | Kilo                                                                       |
+| --------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------- |
+| Adapter                           | `packages/core/src/v2`                        | `packages/core/src/v1`                                                     |
+| `<host>` directory name           | `opencode`                                    | `kilo`                                                                     |
+| Profile variable                  | `OPENCODE_MODEL_PROFILE`                      | `KILO_MODEL_PROFILE`                                                       |
+| Config directory override         | `OPENCODE_CONFIG_DIR`                         | `KILO_CONFIG_DIR`                                                          |
+| Catalog file override             | not read                                      | `KILO_MODELS_PATH`                                                         |
+| Catalog source                    | not read                                      | `KILO_MODELS_URL`, default `https://models.dev`                            |
+| Catalog cache file                | not read                                      | `models.json` for the default source, else `models-<sha1 of the URL>.json` |
+| Line breaks in home and XDG paths | kept                                          | dropped                                                                    |
+| State directory                   | `<XDG_STATE_HOME or ~/.local/state>/opencode` | as OpenCode's with `kilo`, or the data-directory fallback below            |
 
-`stateDirectory` in `packages/core/src/selection.ts` runs on each config hook, each availability check and each fallback lookup, and the TUI reads and writes the saved selection at the `selectionFile` path the last config hook reported. For a profile with `stateInDataDirectory` (Kilo), when `XDG_STATE_HOME` is unset or empty, the plugin uses `<XDG_DATA_HOME or ~/.local/share>/kilo/state` if that folder was a writable directory the first time this process looked at it, and the usual state directory otherwise. Kilo makes that choice once at startup, so the module-level `stateFallbacks` map keeps the plugin's answer for each folder until the process exits: creating or removing the folder later changes nothing until a restart. An explicit `XDG_STATE_HOME` always wins. The plugin never creates that folder, and files written under one directory are not moved when the other is chosen after a restart, so the selection and availability there start from Absent and Unknown.
+`stateDirectory` in `packages/core/src/selection.ts` runs whenever an adapter reads its inputs. On the OpenCode 1 API that is each config hook, each availability check and each fallback lookup, and the TUI reads and writes the saved selection at the `selectionFile` path the last config hook reported. On the OpenCode 2 API it is each refresh. For a profile with `stateInDataDirectory` (Kilo), when `XDG_STATE_HOME` is unset or empty, the plugin uses `<XDG_DATA_HOME or ~/.local/share>/kilo/state` if that folder was a writable directory the first time this process looked at it, and the usual state directory otherwise. Kilo makes that choice once at startup, so the module-level `stateFallbacks` map keeps the plugin's answer for each folder until the process exits: creating or removing the folder later changes nothing until a restart. An explicit `XDG_STATE_HOME` always wins. The plugin never creates that folder, and files written under one directory are not moved when the other is chosen after a restart, so the selection and availability there start from Absent and Unknown.
 
 ```mermaid
 stateDiagram-v2

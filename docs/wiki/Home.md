@@ -2,16 +2,16 @@
 
 Choose agent models by name: give each agent a `modelRef`, map refs to models in one `models.jsonc`, and switch between profiles of concrete models per worktree with `/model-config`. These guides describe the current repository; published packages may differ.
 
-The plugin is published for two hosts, with the same features:
+The plugin is published for two hosts:
 
-- OpenCode 1.19.x: `@lunchbox-labs/opencode-model-profiles`.
+- OpenCode 2.4.x, from 2.4.3: `@lunchbox-labs/opencode-model-profiles`. Version 1 requires OpenCode 2; 0.3.x is the last release for OpenCode 1.
 - Kilo CLI 7.8.x: `@lunchbox-labs/kilo-model-profiles`.
 
-The pages use OpenCode's names. [Host differences](Usage#host-differences) lists the config files, directories, variables and built-in agents that differ on Kilo.
+The pages describe the OpenCode package. [Host differences](Usage#host-differences) lists the config files, directories, variables and built-in agents that differ on Kilo, and what Kilo CLI, whose plugin API is an older one, does differently when it installs the plugin, applies a pick and falls back.
 
 ## User documentation
 
-- [Usage](Usage): installation, `modelRef`, `models.jsonc` and host differences.
+- [Usage](Usage): installation, `modelRef`, `models.jsonc`, the changes in 1.0 and host differences.
 - [Profiles](Profiles): picking a profile, where the choice is saved and precedence.
 - [Fallbacks](Fallbacks): what happens when the configuration or a model can't be used.
 

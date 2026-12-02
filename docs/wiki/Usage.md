@@ -1,22 +1,18 @@
 # Usage
 
-Model Profiles resolves each agent's `modelRef` to a model from `models.jsonc`. It requires Node 22.18+. This page uses OpenCode's names; [Host differences](#host-differences) lists Kilo's.
+Model Profiles resolves each agent's `modelRef` to a model from `models.jsonc`. It requires Node 22.18+. This page describes the OpenCode package; [Host differences](#host-differences) covers Kilo CLI.
 
 ## Install
 
-On OpenCode 1.19.x, starting at 1.19.0, add `@lunchbox-labs/opencode-model-profiles` to `plugin` in both `opencode.jsonc` (the server plugin resolves models) and `tui.jsonc` (the `/model-config` dialog and fallback toasts):
+On OpenCode 2.4.3 or newer in the 2.4 line, add `@lunchbox-labs/opencode-model-profiles` to `plugins` in `opencode.jsonc`. The one entry loads both parts: the server part sets agent models, and the TUI part adds the `/model-config` dialog and fallback toasts.
 
 ```jsonc
-{ "plugin": ["@lunchbox-labs/opencode-model-profiles"] }
+{ "plugins": ["@lunchbox-labs/opencode-model-profiles"] }
 ```
 
-On Kilo CLI 7.8.x, starting at 7.8.27, add `@lunchbox-labs/kilo-model-profiles` to `plugin` in both `kilo.jsonc` and Kilo's `tui.jsonc`:
+Version 1 requires OpenCode 2; 0.3.x is the last release for OpenCode 1. `models.jsonc` and the saved profile choices carry over from 0.3 as they are, and [Changes in 1.0](#changes-in-10) lists what behaves differently.
 
-```jsonc
-{ "plugin": ["@lunchbox-labs/kilo-model-profiles"] }
-```
-
-Each package works only in its own host, and reads only that host's directories and variables.
+For Kilo CLI, see [Install on Kilo](#install-on-kilo). Each package works only in its own host, and reads only that host's directories and variables.
 
 ## Name the model an agent uses
 
@@ -30,25 +26,47 @@ modelRef: reasoning
 ---
 ```
 
-or on an agent entry in `opencode.jsonc`, built-in agents included:
-
-```jsonc
-{ "agent": { "reviewer": { "modelRef": "reasoning" } } }
-```
-
-A resolved ref sets the agent's `model`, replacing any model the agent sets itself, along with the model settings the ref names (see [Model settings](#model-settings)). Settings the ref leaves out keep the agent's own values. `modelRef` is removed before OpenCode builds the agent, so it never reaches a provider as an option.
-
-## models.jsonc
-
-The plugin reads `models.jsonc` from OpenCode's global config directory (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`) each time OpenCode loads a project. To use another file, pass `configFile`: an absolute path, a path that starts with `~/`, or a path resolved against that directory:
+OpenCode keeps a frontmatter key it does not know only in a Markdown agent that uses none of `permissions`, `request`, `system` or `disabled`, which it reads in its older agent format. In an agent that uses those fields, and in an entry under `agents` in `opencode.jsonc`, declare the ref in the request body, where OpenCode puts it either way:
 
 ```jsonc
 {
-  "plugin": [
-    [
-      "@lunchbox-labs/opencode-model-profiles",
-      { "configFile": "models/work.jsonc" },
-    ],
+  "agents": {
+    "reviewer": { "request": { "body": { "modelRef": "reasoning" } } },
+  },
+}
+```
+
+```markdown
+---
+description: Reviews changes
+mode: subagent
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+request:
+  body:
+    modelRef: reasoning
+---
+```
+
+A top-level `modelRef` in such a definition is dropped by OpenCode before the plugin sees it; OpenCode's log names the ignored field. Built-in agents are easiest to give a ref in [`builtins`](#modelsjsonc).
+
+A resolved ref sets the agent's model and variant, replacing any model the agent sets itself. `modelRef` is removed from the request body before OpenCode builds the agent.
+
+The ref's model is the agent's configured model, and OpenCode decides when that is used: a model you pick by hand for an agent is remembered by the TUI and wins over it, and a session keeps the model it already has. New sessions, subagents, titles and compaction that follow their agent's model get the ref's.
+
+## models.jsonc
+
+The plugin reads `models.jsonc` from OpenCode's global config directory (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). To use another file, pass `configFile`: an absolute path, a path that starts with `~/`, or a path resolved against that directory:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@lunchbox-labs/opencode-model-profiles",
+      "options": { "configFile": "models/work.jsonc" },
+    },
   ],
 }
 ```
@@ -57,13 +75,13 @@ The plugin reads `models.jsonc` from OpenCode's global config directory (`OPENCO
 {
   "$schema": "https://cdn.jsdelivr.net/npm/@lunchbox-labs/opencode-model-profiles/schema.json",
   "defaults": {
-    "reasoning": { "model": "openai/gpt-6-astra", "variant": "high" },
+    "reasoning": "openai/gpt-6-astra#high",
     "coding": "openai/gpt-5.6-sol",
     "system": "openai/gpt-5.6-terra",
   },
   "profiles": {
     "anthropic-latest": {
-      "reasoning": { "model": "anthropic/claude-opus-5-5", "variant": "high" },
+      "reasoning": "anthropic/claude-opus-5-5#high",
       "coding": "anthropic/claude-sonnet-5-5",
     },
   },
@@ -71,60 +89,75 @@ The plugin reads `models.jsonc` from OpenCode's global config directory (`OPENCO
 }
 ```
 
-- `defaults` maps ref names to models. A model is `"provider/model"`, or an object with `model` and the [model settings](#model-settings) to send with it.
+- `defaults` maps ref names to models. A model is `"provider/model"`, `"provider/model#variant"` as OpenCode writes model references, or an object with `model` and the [model settings](#model-settings) to send with it. An object's `variant` key does the same as `#variant` and wins over it.
 - `profiles` maps profile names to refs. A ref the selected profile leaves out comes from `defaults`.
-- `builtins` gives refs to OpenCode's built-in agents: `build`, `plan`, `general`, `explore`, `compaction`, `title` and `summary`. A built-in can also take a `modelRef` on its entry in `opencode.jsonc`, like any other agent. That entry's `modelRef`, or a `model` it sets itself, wins over `builtins`. Built-ins with neither keep OpenCode's default model choice. Kilo's built-in agents are listed under [Host differences](#host-differences).
+- `builtins` gives refs to OpenCode's built-in agents: `build`, `plan`, `general`, `explore`, `compaction`, `title` and `summary`. A `modelRef` the built-in's own definition declares, or a `model` it sets itself, wins over `builtins`. Built-ins with neither keep OpenCode's default model choice. An entry for a built-in the project does not have, such as one you disabled, is skipped with a notice.
 - `defaultProfile` (optional) names the profile used when none is saved for the worktree.
+
+The file is read again when OpenCode's config or models change (`opencode reload`, an edited config file, a provider that connects), when `/model-config` opens and when you pick a profile. An edit to `models.jsonc` alone therefore applies the next time one of those happens; opening `/model-config` is the quickest.
 
 ## Model settings
 
-An object ref takes the model settings of an OpenCode agent entry, so a ref carries the agent settings its model needs:
+An object ref carries the settings its model needs:
 
 ```jsonc
 {
   "defaults": {
     "reasoning": {
-      "model": "openai/gpt-6-astra",
-      "variant": "high",
+      "model": "openai/gpt-6-astra#high",
       "options": { "reasoningSummary": "detailed" },
     },
     "coding": {
       "model": "openai/gpt-6",
+      "temperature": 0.2,
       "reasoningEffort": "high",
-      "textVerbosity": "low",
     },
   },
 }
 ```
 
-- `variant`, `temperature` and `top_p` replace the agent's own values. A request the agent sends to another model, such as a fallback or a model picked by hand, gets the agent's own `temperature` and `top_p` back, or the provider's default where the agent sets none, since some providers refuse another model's sampling settings. The ref's `options` still go with it, as an agent's options do in OpenCode.
-- `options` are provider options. They merge over the agent's own `options` the way OpenCode merges them: nested objects key by key, the ref winning where both set a value. As in OpenCode, the variant's own options still win over them.
-- Any other key goes into `options`, as OpenCode does for an agent entry, so `"reasoningEffort": "high"` is the same as `"options": { "reasoningEffort": "high" }`.
-- Agent settings that are not about the model, such as `prompt`, `steps`, `mode` or `permission`, are left out with a notice. Set those on the agent.
+- `temperature` and `top_p` are sent as the request's sampling settings.
+- `options` are provider options. Any other key is one too, so `"reasoningEffort": "high"` is the same as `"options": { "reasoningEffort": "high" }`. They merge over the options OpenCode built for the request from the model and its variant: nested objects key by key, the ref winning where both set a value.
+- Keys that configure the agent rather than its model, such as `system`, `permissions`, `steps` or `mode`, are left out with a notice. Set those on the agent.
 
-The settings apply only when the ref does. A ref whose model is unavailable leaves the agent's own model and settings. A profile's ref replaces the default's whole entry, settings included, so a profile that sets `"coding": "openai/gpt-6-luna"` drops the settings `defaults.coding` has. An invalid setting is left out with a notice and the rest of the ref still applies.
+OpenCode 2 has no agent-level model settings, so the plugin adds a ref's settings to each request the agent sends to the ref's model: prompts, compaction and, for the `title` agent's ref, titles. A request that runs on another model, such as one picked by hand, gets none of them. For settings that should apply however the model is chosen, define a variant on the model in `opencode.jsonc` and name it in the ref.
+
+A variant the model does not offer is left off with a notice, and the agent uses the model's default variant. A ref whose model is unavailable is not applied at all (see [Fallbacks](Fallbacks)). A profile's ref replaces the default's whole entry, settings included, so a profile that sets `"coding": "openai/gpt-6-luna"` drops the settings `defaults.coding` has. An invalid setting is left out with a notice and the rest of the ref still applies.
 
 Fuller examples are in [packages/opencode/examples/models.jsonc](https://github.com/lunchbox-labs/model-profiles-plugin/blob/main/packages/opencode/examples/models.jsonc) and, for Kilo, [packages/kilo/examples/models.jsonc](https://github.com/lunchbox-labs/model-profiles-plugin/blob/main/packages/kilo/examples/models.jsonc).
 
 [Profiles](Profiles) covers switching profiles, and [Fallbacks](Fallbacks) what happens when an entry or model can't be used.
 
+## Changes in 1.0
+
+Version 1 is built on OpenCode 2's plugin API, and some behaviour changed with it:
+
+- One `plugins` entry in `opencode.jsonc` loads both parts, and options are passed as `{ "package", "options" }`.
+- `modelRef` sits in the agent's request body, as [above](#name-the-model-an-agent-uses).
+- A ref's `temperature`, `top_p` and options reach only requests on the ref's own model. OpenCode 2 has no agent-level `temperature`, `top_p` or `options`, so there is nothing for a ref to merge with or to restore on another model.
+- A pick, an edited `models.jsonc` and a provider that connects apply by rebuilding OpenCode's agents. Nothing is disposed, so running sessions, terminals, MCP and LSP servers are left alone, and a pick never waits for them.
+- A ref whose model is unavailable is left unapplied, and the plugin no longer moves a prompt off a model: OpenCode 2 chooses the session's model itself. Availability is no longer saved between starts.
+- `OPENCODE_MODEL_PROFILE` is read by the OpenCode server, which with the shared background service is not the terminal you start `opencode` in (see [Profiles](Profiles)).
+- The server part logs problems and the TUI part toasts them; a client without the TUI part, such as `opencode run`, sees them only in the server's log.
+
 ## Host differences
 
-Both packages behave the same apart from these host names and directories. `<config>`, `<data>`, `<state>` and `<cache>` stand for `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME`, else `~/.config`, `~/.local/share`, `~/.local/state` and `~/.cache`.
+The two hosts have different plugin APIs. `models.jsonc`, refs, profiles and `/model-config` are the same on both; the table lists each host's names and directories, and the sections after it what Kilo does differently. `<config>`, `<data>`, `<state>` and `<cache>` stand for `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME`, else `~/.config`, `~/.local/share`, `~/.local/state` and `~/.cache`.
 
 | | OpenCode | Kilo CLI |
 | --- | --- | --- |
 | Package | `@lunchbox-labs/opencode-model-profiles` | `@lunchbox-labs/kilo-model-profiles` |
-| Plugin config files | `opencode.jsonc` and `tui.jsonc` | `kilo.jsonc` and `tui.jsonc` |
+| Plugin config | `plugins` in `opencode.jsonc` | `plugin` in `kilo.jsonc` and `tui.jsonc` |
 | `models.jsonc` directory | `OPENCODE_CONFIG_DIR`, else `<config>/opencode` | `KILO_CONFIG_DIR`, else `<config>/kilo` |
-| Saved choices and availability | `<state>/opencode` | `<state>/kilo`, or `<data>/kilo/state` (see below) |
-| Provider credentials checked | `<data>/opencode/auth.json` | `<data>/kilo/auth.json` |
-| models.dev catalog | `OPENCODE_MODELS_PATH`, else OpenCode's cached copy of `OPENCODE_MODELS_URL` (default `https://models.opencode.ai`) in `<cache>/opencode` | `KILO_MODELS_PATH`, else Kilo's cached copy of `KILO_MODELS_URL` (default `https://models.dev`) in `<cache>/kilo` |
-| Profile for one process | `OPENCODE_MODEL_PROFILE` | `KILO_MODEL_PROFILE` |
+| Saved choices | `<state>/opencode` | `<state>/kilo`, or `<data>/kilo/state` (see below), with saved availability |
+| Availability comes from | the models OpenCode lists | the connected providers, saved per provider setup (`<data>/kilo/auth.json`, the catalog and Kilo organization) |
+| models.dev catalog | not read | `KILO_MODELS_PATH`, else Kilo's cached copy of `KILO_MODELS_URL` (default `https://models.dev`) in `<cache>/kilo` |
+| Profile variable | `OPENCODE_MODEL_PROFILE`, read by the OpenCode server | `KILO_MODEL_PROFILE`, read by the `kilo` process |
+| Model with a variant | `"provider/model#variant"` or a `variant` key | a `variant` key |
 | `$schema` | `https://cdn.jsdelivr.net/npm/@lunchbox-labs/opencode-model-profiles/schema.json` | `https://cdn.jsdelivr.net/npm/@lunchbox-labs/kilo-model-profiles/schema.json` |
 | Built-in agents in `builtins` | `build`, `plan`, `general`, `explore`, `compaction`, `title`, `summary` | `code`, `plan`, `debug`, `ask`, `orchestrator`, `general`, `explore`, `scout`, `compaction`, `title`, `summary` |
 
-On Kilo:
+Also on Kilo:
 
 - `build` is the old name of `code`, and still works in `builtins` and on agent entries. When both are set, `code` wins. Reports, `/model-config` and fallbacks use `code`.
 - `scout` is an experimental agent. `builtins.scout` applies only when `KILO_EXPERIMENTAL` or `KILO_EXPERIMENTAL_SCOUT` is `true` or `1`, or when the config defines a `scout` agent; otherwise it is skipped with a notice.
@@ -133,3 +166,41 @@ On Kilo:
 - Which providers connect also depends on the Kilo organization in use (`KILO_ORG_ID`, the account of a Kilo sign-in, or the `kilo` provider's organization setting), so availability is saved separately for each. The organization id is used only to tell setups apart and is never written to a file.
 
 The two packages never read or move each other's files or variables, so OpenCode and Kilo keep separate saved choices on one machine.
+
+### Install on Kilo
+
+On Kilo CLI 7.8.x, starting at 7.8.27, add `@lunchbox-labs/kilo-model-profiles` to `plugin` in both `kilo.jsonc` (the server plugin resolves models) and Kilo's `tui.jsonc` (the `/model-config` dialog and fallback toasts):
+
+```jsonc
+{ "plugin": ["@lunchbox-labs/kilo-model-profiles"] }
+```
+
+Pass `configFile` as the second element of a tuple: `["@lunchbox-labs/kilo-model-profiles", { "configFile": "models/work.jsonc" }]`.
+
+### Agents and settings on Kilo
+
+Kilo CLI has an older plugin API and agent format, so the Kilo package works differently in these ways:
+
+- `modelRef` goes at the top level of an agent's Markdown frontmatter or of its entry under `agent` in `kilo.jsonc`, built-in agents included.
+- A model is `"provider/model"` with the variant in a separate `variant` key; `#variant` is not read.
+- A ref takes the model settings of a Kilo agent entry. `variant`, `temperature` and `top_p` replace the agent's own values, and `options` merge over the agent's own `options`, the ref winning where both set a value; as in Kilo, the variant's own options still win over them. Settings the ref leaves out keep the agent's values.
+- A request the agent sends to another model, such as a fallback or a model picked by hand, gets the agent's own `temperature` and `top_p` back, or the provider's default where the agent sets none. The ref's `options` still go with it, as an agent's options do in Kilo.
+- `models.jsonc` is read each time Kilo loads a project.
+
+### Profiles on Kilo
+
+Picking a profile saves it and reloads the project so it applies at once. If a session is busy or a terminal is open (a reload would end it), the choice is saved, marked **saved, applies on reload**, and the project reloads once no session is busy and every terminal is closed, unless another reload applies it first. `KILO_MODEL_PROFILE` is read from the environment of the `kilo` process.
+
+In the dialog, Escape in a ref's details or in a value goes back one step, and a fallback row toasts its full text.
+
+### Fallbacks on Kilo
+
+A ref whose model no connected provider offers falls back to the model Kilo would use without the ref: the agent's own `model`, a subagent's parent model, else Kilo's default.
+
+The plugin applies refs before Kilo loads providers, so it saves which models were available in Kilo's state directory and leaves unavailable refs out from the next start. It saves them separately for each provider setup (the `provider` config, the providers `auth.json` holds credentials for, which of the environment variables providers connect with are set, as Kilo's cached models.dev catalog lists them, and the Kilo organization in use), so processes started from different environments on one project don't undo each other's. The eight most recently used setups are kept per project.
+
+Until it has checked once, prompts to such a model are moved to the fallback, with the agent's own `temperature` and `top_p` but still the ref's `options` until the reload leaves the ref out, and once no session is busy and no terminal is open the plugin reloads the project, which restarts its MCP and LSP servers. It tries again whenever a session goes idle or a terminal exits or closes, shows a warning toast while an open terminal holds the reload back, and stops after three reloads Kilo refuses.
+
+That covers built-in agents such as `compaction` and `title` that never receive a prompt of their own; in the first process that meets a broken ref they, and commands that name the agent, can still fail until that reload. A prompt that reuses a ref's unavailable model after the ref is fixed falls back too, while a model you set yourself, on an agent without a ref or as the top-level `model`, is left as Kilo would use it, even one a ref used before. If a provider connects after the last check, its refs apply again after the first reload.
+
+The server plugin also toasts a prompt that runs on another model because of a ref, once per process, so clients without the TUI plugin that show Kilo's toasts see it too. It is also logged as a warning, the only trace in `kilo run` (see `--print-logs`).
