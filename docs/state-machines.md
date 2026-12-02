@@ -37,9 +37,10 @@ stateDiagram-v2
 
 `createServerPlugin` in `packages/core/src/v2/server.ts` keeps `inputs` (models.jsonc, the saved selection and the profile variable, as last read), `available` (the models OpenCode last listed, with their variants) and `applied` (the report and each agent's ref settings from the last run of the transform).
 
-- Setup reads `inputs` and `available`, registers the session hooks and the RPC contract, and registers the agent transform last. `applied` starts as "nothing applied" and stays so until OpenCode first builds its agents.
+- Setup reads `inputs`, registers the session hooks and the RPC contract, starts the event watcher and registers the agent transform last. `applied` starts as "nothing applied" and stays so until OpenCode first builds its agents. `available` is not read during setup: OpenCode's own provider plugins register after it, so a list read there could miss the providers its config defines. It stays unknown until the first check.
 - OpenCode runs the transform on every rebuild of its agents: its own config and agent-file reloads, and the plugin's `ctx.agent.reload()`. Each run takes `request.body.modelRef` off every agent, resolves the refs from `inputs`, sets `agent.model` for each ref whose model is in `available`, and replaces `applied`. The transform is synchronous and reads no file.
-- `available` is unknown while OpenCode lists no models, and every ref is then applied. A list error keeps the previous `available` and is logged.
+- `available` is unknown before the first check and while OpenCode lists no models, and every ref is then applied. A list error keeps the previous `available` and is logged.
+- The transform runs after OpenCode's config, as [Transform placement](#transform-placement) arranges, so it sees an agent's own `model` next to its ref. A declared `modelRef` replaces the agent's own model; a `builtins` entry applies only to a built-in that has neither a `modelRef` nor a model of its own, which includes the title agent's model from `small_model`.
 - A ref whose model is not in `available` is not applied and gets a notice. A ref whose variant its model does not offer is applied without the variant, with a notice. A `builtins` entry for an agent the editor does not hold is skipped with a notice, so the plugin never creates an agent.
 - If resolving throws, the transform catches it: nothing is applied, a notice says so, and `modelRef` is still taken off where the editor allows. The next rebuild runs the transform afresh. The transform never throws, because OpenCode detaches everything the plugin registered when one does.
 - The session hooks read `applied.settings`: a request by an agent on its applied ref's model gets the ref's `temperature`, `top_p` and options; any other request is left alone. A hook that throws internally leaves the request as OpenCode built it.
@@ -62,46 +63,76 @@ Availability, which is part of the inputs' signature:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Unknown: OpenCode lists no models, every ref applies
-    [*] --> Known: OpenCode lists models
+    [*] --> Unknown: setup, nothing listed yet, every ref applies
     Unknown --> Known: refresh lists models
     Known --> Known: refresh lists models, or a list error keeps the last list
     Known --> Unknown: refresh lists none
     Unknown --> Unknown: list error or still none
 ```
 
+### Transform placement
+
+OpenCode replays agent transforms in the order they were registered, and registers its own config transform, which adds the agents and models of `opencode.jsonc` and the agent files, after every plugin's `setup`. A transform registered in `setup` therefore runs before those agents exist. `verifyPlacement` in `packages/core/src/v2/server.ts` moves it behind them. Its state is `registration` and `active` (the registration whose passes count), `moves` (when the transform was last moved), `unplaced` and `moveProblem`.
+
+- Each pass of the transform records what it left (`applied.placed`): the agents it saw, the model it set on each agent it gave one, and the built-ins models.jsonc names. `verifyPlacement` lists OpenCode's agents, which also makes OpenCode rebuild them if needed, and compares. An agent that still declares `request.body.modelRef`, a named built-in the pass never saw, and an agent whose model is not the one the pass set (or that is gone) were changed after the pass.
+- When something was, `moveLast` registers the transform again, which puts it last, makes the new registration the `active` one, and then disposes the earlier one. A registration that is not `active` does nothing, so the refs are applied exactly once whichever of the two the host still holds, and the check runs again.
+- If the host refuses the new registration, the earlier one becomes `active` again, the agents are reloaded so that it applies what it can see, and `moveProblem` adds a notice; the next check tries again. If the host refuses to dispose the earlier registration, that is logged and the registration stays as a step that does nothing.
+- Moves are limited to `placementAttempts` (3) per `placementWindow` (10 seconds), so two plugins that both insist on running last cannot keep rebuilding the agents. At the limit the transform stays where it is and `unplaced` adds a notice naming the affected agents. A later check moves it again once the window has passed, and a `plugin.updated` event clears the window at once, since a changed plugin set makes OpenCode register its transforms again.
+- A check that finds nothing changed clears `unplaced` and `moveProblem`. A pass that failed inside the editor says nothing about placement, so no move is made for it. If OpenCode cannot list its agents, the check is skipped and logged.
+- It runs at the end of every [refresh](#refresh) pass.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Placed: setup registers the transform
+    Placed --> Placed: check finds nothing changed after the pass
+    Placed --> Moving: something changed the agents after the pass
+    Moving --> Placed: registered again last, earlier registration disposed or left doing nothing
+    Moving --> Refused: the host refuses the new registration, earlier one active again, notice
+    Refused --> Moving: next check
+    Moving --> Unplaced: three moves within the window, notice
+    Unplaced --> Moving: window passed, or plugin.updated
+    Unplaced --> Placed: nothing changes the agents after the pass any more
+    Refused --> Placed: nothing changes the agents after the pass any more
+    Placed --> [*]: plugin disposed
+    Unplaced --> [*]: plugin disposed
+    Refused --> [*]: plugin disposed
+```
+
 ### Refresh
 
-`refresh` re-reads `inputs` and `available` and, when their signature differs from the applied one, stores them and awaits `ctx.agent.reload()`, which makes OpenCode run the transform again. `refreshing` holds the pass in flight and `refreshRequested` whether another was asked for meanwhile, so passes never overlap and any number of requests during one share a single further pass.
+`refresh` runs one check at a time. A pass re-reads `inputs` and `available` and, when their signature differs from the applied one, stores them and awaits `ctx.agent.reload()`, which makes OpenCode run the transform again. It then verifies the [transform's placement](#transform-placement), sets `checked` and [announces](#problem-announcements) what changed. `refreshing` holds the pass in flight and `refreshRequested` whether another was asked for meanwhile, so passes never overlap and any number of requests during one share a single further pass.
 
-- Triggers: a `model.updated` or `config.updated` event for this location, each new event subscription after a failure, the `view` RPC method (the TUI starting or opening `/model-config`) and the `select` RPC method after it wrote the selection.
-- An unchanged signature reloads nothing, so repeated events cost one read each and no rebuild.
+- Triggers: a `model.updated`, `config.updated`, `agent.updated` or `plugin.updated` event for this location, each new event subscription after a failure, the `view` RPC method (the TUI starting or opening `/model-config`), the `select` RPC method after it wrote the selection, and a timer `startupCheckDelay` (500 ms) after setup. OpenCode publishes `plugin.updated` when the activation that ran `setup` has ended, which is when its config has registered; the timer covers a subscription that opened too late to see it.
+- An unchanged signature reloads nothing, so repeated events cost one read and one listing each and no rebuild. The plugin's own reloads and moves publish `agent.updated`, and the pass that follows finds nothing to do.
 - A read or reload error is logged and leaves the last inputs applied; the next trigger tries again. A models file that cannot be parsed is not an error here: it is a loaded state with notices.
-- After `refresh`, the RPC methods await `ctx.agent.list()` so that `applied` reflects the new inputs before they answer.
-- Once the plugin is disposed, a pass in flight stops before storing or reloading and no further pass starts.
+- The RPC methods await the pass, so `applied` reflects the new inputs and the final placement before they answer.
+- Once the plugin is disposed, a pass in flight stops before storing or reloading and no further pass starts; the startup timer is cleared.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
-    Idle --> Reading: event, resubscription, view or select
+    Idle --> Reading: event, resubscription, view, select or startup timer
     Reading --> Reading: requests during the pass, one more pass
-    Reading --> Idle: unchanged, nothing reloaded
+    Reading --> Placing: unchanged, nothing reloaded
     Reading --> Reloading: inputs or availability changed
-    Reloading --> Idle: agents reloaded, transform ran
-    Reloading --> Reading: a request arrived during the pass
-    Reading --> Idle: read error, logged, last inputs stay
-    Reloading --> Idle: reload error, logged
+    Reloading --> Placing: agents reloaded, transform ran
+    Reading --> Placing: read error, logged, last inputs stay
+    Reloading --> Placing: reload error, logged
+    Placing --> Idle: placement verified or left with a notice, problems announced
+    Placing --> Reading: a request arrived during the pass
     Idle --> [*]: plugin disposed
     Reading --> [*]: plugin disposed
     Reloading --> [*]: plugin disposed
+    Placing --> [*]: plugin disposed
 ```
 
 ### Event watcher
 
-`watchChanges` subscribes to OpenCode's `model.updated` and `config.updated` events and calls `refresh` for each one that has no location or this plugin's location. `watchStopped` records that it gave up.
+`watchChanges` subscribes to OpenCode's `model.updated`, `config.updated`, `agent.updated` and `plugin.updated` events and calls `refresh` for each one that has no location or this plugin's location (directory and workspace): on a shared server the stream carries every open project's events. It starts before the transform is registered, so that the events OpenCode publishes at the end of activation are not missed. `watchStopped` records that it gave up.
 
 - A stream that throws or ends is logged and, after `watchRetryDelay` (1 s), subscribed to again, followed by a refresh for whatever changed meanwhile. An event that arrives resets the failure count.
 - After `watchAttemptLimit` (3) failures in a row the loop exits and sets `watchStopped`, which adds a notice saying that refs may be out of date and that `/model-config` checks them. It is announced like any other problem.
+- If the loop itself throws, which nothing in it is expected to do, that is the same exit: `watchStopped` is set and announced.
 - The `view` RPC method starts the loop again when `watchStopped` is set, and clears it, so the notice goes away with the next announcement.
 - Disposing the plugin aborts the subscription and the retry delay.
 
@@ -121,10 +152,10 @@ stateDiagram-v2
 
 ### Problem announcements
 
-`announce` runs after every transform run and when the watcher stops. `logged` and `told` hold the notice lists last written to the server log and last emitted to the TUI as the RPC event `changed`; both start as the empty list, so a start without problems announces nothing.
+`announce` runs after every transform run, at the end of every refresh pass and when the watcher stops. It does nothing until the first check has run (`checked`): what the transform saw before OpenCode's config registered says little about the config's agents. `logged` and `told` hold the notice lists last written to the server log and last emitted to the TUI as the RPC event `changed`; both start as the empty list, so a start without problems announces nothing.
 
 - A notice list equal to `logged` is not logged again, and one equal to `told` is not emitted again, so replays of the transform with the same result are silent.
-- A failed emit is logged and leaves `told` as it was, so the next announcement sends the list again. Until then the TUI still gets the problems from the `view` method whenever `/model-config` opens.
+- A failed emit leaves `told` as it was, so the next announcement sends the list again; the failure is logged once for the same list (`untold`). Until then the TUI still gets the problems from the `view` method whenever `/model-config` opens.
 - Nothing is announced after the plugin is disposed.
 
 ```mermaid

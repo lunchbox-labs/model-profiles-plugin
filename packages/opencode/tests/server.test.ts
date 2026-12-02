@@ -10,6 +10,8 @@ import {
   type ModelConfigView,
   type SelectResult,
   createServerPlugin,
+  placementAttempts,
+  placementWindow,
   readAvailableModels,
   watchAttemptLimit,
 } from "@lunchbox-labs/model-profiles-core/v2";
@@ -55,6 +57,8 @@ const stoppedWatching =
 
 interface Started {
   fake: FakeServer;
+  /** What the plugin had done when its setup returned, before OpenCode registered its config. */
+  afterSetup: { modelLists: number };
   configFile: string;
   environment: NodeJS.ProcessEnv;
   warnings: () => string[];
@@ -72,6 +76,12 @@ async function start(
     options?: unknown;
     environment?: NodeJS.ProcessEnv;
     prepare?: (fake: FakeServer) => void;
+    /** False to leave the plugin where its setup ended: nothing has asked it for a check yet. */
+    settle?: boolean;
+    /** False when OpenCode's events about the end of activation never reach the plugin. */
+    announced?: boolean;
+    startupCheckDelay?: number;
+    now?: () => number;
   } = {},
 ): Promise<Started> {
   const project = await temporaryProject(
@@ -88,14 +98,25 @@ async function start(
     agent("explore"),
     agent("general", { model: "openai/gpt-6-luna" }),
   ];
+  // OpenCode's own agents exist before the plugin starts; what its config says about them is added afterwards.
+  fake.builtIn = fake.agents
+    .map((entry) => entry.id)
+    .filter((id) => host.builtInAgents.includes(id));
   fake.models = given.offered ?? offered;
   given.prepare?.(fake);
   const cleanup = await createServerPlugin(host, {
     watchRetryDelay: 1,
+    startupCheckDelay: given.startupCheckDelay ?? 60_000,
     environment,
+    ...(given.now === undefined ? {} : { now: given.now }),
   }).setup(fake.context());
-  // OpenCode builds its agents before it runs anything with them.
-  fake.current();
+  const afterSetup = { modelLists: fake.modelLists };
+  fake.activate({ silent: given.announced === false });
+  if (given.settle !== false) {
+    // The check OpenCode's events ask for once activation has ended; counts start after it.
+    await fake.handlers.view({});
+    fake.reloads = 0;
+  }
   let stopped = false;
   const stop = async () => {
     if (!stopped && typeof cleanup === "function") {
@@ -106,6 +127,7 @@ async function start(
   t.after(stop);
   return {
     fake,
+    afterSetup,
     configFile: project.configFile,
     environment,
     warnings: () => warn.mock.calls.map((call) => String(call.arguments[0])),
@@ -158,10 +180,12 @@ test("the models file comes from the plugin's options, relative to the config di
   const fake = new FakeServer(path.dirname(configFile), {
     configFile: "team/refs.jsonc",
   });
+  fake.builtIn = ["build"];
   fake.agents = [agent("build", { modelRef: "coding" })];
   fake.models = offered;
   const cleanup = await createServerPlugin(host, {
     watchRetryDelay: 1,
+    startupCheckDelay: 60_000,
     environment,
   }).setup(fake.context());
   t.after(async () => {
@@ -169,8 +193,9 @@ test("the models file comes from the plugin's options, relative to the config di
       await cleanup();
     }
   });
-  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+  fake.activate();
   const view = (await fake.handlers.view({})) as ModelConfigView;
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
   assert.equal(view.report.configFile, custom);
 });
 
@@ -351,6 +376,233 @@ test("a failure while applying refs never leaves the transform, and is reported"
   assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
 });
 
+const moved = (fake: FakeServer) => fake.registrations - 1;
+
+test("OpenCode registers its config's agents after the plugin, so the transform moves behind them", async (t) => {
+  const { fake, afterSetup, warnings } = await start(t, {
+    settle: false,
+    agents: [
+      agent("build", { modelRef: "coding" }),
+      agent("review", { modelRef: "reasoning", model: "openai/gpt-6-luna" }),
+      agent("title"),
+      agent("explore"),
+    ],
+  });
+  // Nothing reads OpenCode's models during setup: its own provider plugins have not registered yet.
+  assert.equal(afterSetup.modelLists, 0);
+  // The event OpenCode publishes when activation ends is what asks for the check.
+  await eventually(
+    () => fake.agentModel("review") === "openai/gpt-6#high",
+    "the config's agent did not get its ref's model",
+  );
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+  assert.equal(fake.agentModel("title"), "anthropic/claude-haiku");
+  for (const built of fake.current().values()) {
+    assert.deepEqual(built.request.body, {});
+  }
+  assert.equal(moved(fake), 1);
+  assert.equal(fake.disposals, 1);
+  await pause();
+  // One move is enough, and nothing about the build made before it is announced.
+  assert.equal(moved(fake), 1);
+  assert.deepEqual(fake.emitted, []);
+  assert.deepEqual(warnings(), []);
+});
+
+test("the first check still runs when OpenCode's events about activation were missed", async (t) => {
+  const { fake } = await start(t, {
+    settle: false,
+    announced: false,
+    startupCheckDelay: 5,
+  });
+  await eventually(
+    () => fake.agentModel("build") === "anthropic/claude-opus",
+    "the startup check did not run",
+  );
+  assert.equal(moved(fake), 1);
+});
+
+test("a ref wins over the agent's own model, and an agent's own model wins over builtins", async (t) => {
+  const { fake, view } = await start(t, {
+    agents: [
+      agent("review", { modelRef: "reasoning", model: "openai/gpt-6-luna" }),
+      // What OpenCode makes of `small_model`: the title agent's own model.
+      agent("title", { model: "openai/gpt-6-luna" }),
+      agent("explore"),
+    ],
+  });
+  assert.equal(fake.agentModel("review"), "openai/gpt-6#high");
+  assert.equal(fake.agentModel("title"), "openai/gpt-6-luna");
+  assert.equal(fake.agentModel("explore"), "anthropic/claude-haiku");
+  const { report } = await view();
+  assert.deepEqual(report.notices, []);
+  assert.deepEqual(report.refs.find((ref) => ref.ref === "support")?.agents, [
+    "explore",
+  ]);
+});
+
+test("a built-in the config disables is reported for its builtins entry once the transform runs after the config", async (t) => {
+  const { fake, view } = await start(t, {
+    prepare: (prepared) => {
+      prepared.removed = ["explore"];
+    },
+  });
+  assert.equal(fake.current().has("explore"), false);
+  assert.deepEqual((await view()).report.notices, [
+    "builtins.explore is ignored: OpenCode has no explore agent in this project.",
+  ]);
+});
+
+test("an agent the config adds later is picked up without another move", async (t) => {
+  const { fake } = await start(t);
+  assert.equal(moved(fake), 1);
+  fake.agents.push(agent("docs", { modelRef: "support" }));
+  fake.agentsChanged();
+  await eventually(
+    () => fake.agentModel("docs") === "anthropic/claude-haiku",
+    "the new agent did not get its ref's model",
+  );
+  await pause();
+  assert.equal(moved(fake), 1);
+
+  // A changed plugin set makes OpenCode register its config again, behind the plugin.
+  fake.activate();
+  await eventually(() => moved(fake) === 2, "the transform did not move again");
+  assert.equal(fake.agentModel("docs"), "anthropic/claude-haiku");
+  assert.deepEqual(fake.current().get("docs")?.request.body, {});
+});
+
+test("the transform stops moving after three tries in ten seconds and says which agents are affected", async (t) => {
+  let clock = 1_000_000;
+  const { fake, view, warnings } = await start(t, {
+    now: () => clock,
+    prepare: (prepared) => {
+      // Another plugin that sets build's model after whatever ran before it.
+      prepared.alwaysLast = (editor) => {
+        editor.update("build", (edited) => {
+          edited.model = { providerID: "local", id: "qwen" };
+        });
+      };
+    },
+  });
+  const notice =
+    "Model refs may not be applied to build: something changes OpenCode's agents after Model Profiles, and moving behind it 3 times did not help. Opening /model-config checks again.";
+  assert.equal(moved(fake), placementAttempts);
+  assert.deepEqual((await view()).report.notices, [notice]);
+  assert.equal(moved(fake), placementAttempts);
+  assert.ok(warnings().includes(`model-profiles: ${notice}`));
+  await eventually(
+    () => fake.emitted.length === 1,
+    "the TUI was not told that refs may not be applied",
+  );
+
+  // Once the window has passed, a check tries again.
+  clock += placementWindow + 1;
+  await view();
+  assert.equal(moved(fake), placementAttempts * 2);
+
+  // A changed plugin set clears the window at once.
+  fake.streams.at(-1)!.push({
+    type: "plugin.updated",
+    location: { directory: fake.directory },
+  });
+  await eventually(
+    () => moved(fake) === placementAttempts * 3,
+    "the changed plugin set did not allow more moves",
+  );
+
+  // The other plugin is gone: the notice goes with it, without another move.
+  fake.alwaysLast = undefined;
+  fake.agentsChanged();
+  await eventually(
+    () => fake.agentModel("build") === "anthropic/claude-opus",
+    "the ref was not applied",
+  );
+  assert.deepEqual((await view()).report.notices, []);
+  assert.equal(moved(fake), placementAttempts * 3);
+});
+
+test("a move OpenCode refuses leaves the earlier registration working and is tried again", async (t) => {
+  const { fake, view, warnings } = await start(t, {
+    settle: false,
+    prepare: (prepared) => {
+      prepared.agents.push(agent("review", { modelRef: "reasoning" }));
+    },
+  });
+  fake.transformFailure = "registry is closed";
+  const first = (await fake.handlers.view({})) as ModelConfigView;
+  const notice =
+    "Model Profiles could not move behind OpenCode's own agent setup (registry is closed), so refs declared in agent definitions may not be applied; opening /model-config tries again.";
+  assert.deepEqual(first.report.notices, [notice]);
+  assert.equal(moved(fake), 0);
+  assert.equal(fake.disposals, 0);
+  // The registration from setup still applies what it can see: the built-ins' entries in models.jsonc.
+  assert.equal(fake.agentModel("title"), "anthropic/claude-haiku");
+  assert.equal(fake.agentModel("review"), undefined);
+  assert.ok(warnings().includes(`model-profiles: ${notice}`));
+
+  fake.transformFailure = undefined;
+  const second = await view();
+  assert.deepEqual(second.report.notices, []);
+  assert.equal(moved(fake), 1);
+  assert.equal(fake.agentModel("review"), "openai/gpt-6#high");
+});
+
+test("a moved registration OpenCode will not remove does nothing from then on", async (t) => {
+  const { fake, view, warnings } = await start(t, {
+    prepare: (prepared) => {
+      prepared.disposeFailure = "scope is closed";
+    },
+  });
+  assert.equal(moved(fake), 1);
+  assert.equal(fake.disposals, 0);
+  assert.ok(
+    warnings().includes(
+      "model-profiles: Could not remove the agent step that was moved (scope is closed); it stays registered and does nothing.",
+    ),
+  );
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+  const { report } = await view();
+  assert.deepEqual(report.notices, []);
+  assert.deepEqual(report.refs.find((ref) => ref.ref === "coding")?.agents, [
+    "build",
+  ]);
+});
+
+test("when OpenCode cannot list its agents the placement check is skipped and logged", async (t) => {
+  const { fake, view, warnings } = await start(t, { settle: false });
+  fake.listFailure = "not ready";
+  await fake.handlers.view({});
+  assert.equal(moved(fake), 0);
+  assert.ok(
+    warnings().includes(
+      "model-profiles: Could not read OpenCode's agents (not ready).",
+    ),
+  );
+  fake.listFailure = undefined;
+  await view();
+  assert.equal(moved(fake), 1);
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+});
+
+test("a provider OpenCode's config defines is not reported missing before the first check", async (t) => {
+  const { fake, view, warnings } = await start(t, {
+    settle: false,
+    announced: false,
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+    // What OpenCode lists before its config's providers register.
+    offered,
+  });
+  fake.current();
+  await pause();
+  assert.deepEqual(fake.emitted, []);
+  assert.deepEqual(warnings(), []);
+  fake.models = [...offered, model("local/qwen")];
+  assert.deepEqual((await view()).report.notices, []);
+  assert.equal(fake.agentModel("build"), "local/qwen");
+  assert.deepEqual(fake.emitted, []);
+});
+
 test("a request on the ref's model gets the ref's settings; one on another model keeps OpenCode's", async (t) => {
   const { fake } = await start(t);
   assert.deepEqual(
@@ -427,7 +679,12 @@ test("a ref that is no longer applied stops setting request settings", async (t)
 
 test("a config change re-reads models.jsonc and reloads the agents; other locations' events are ignored", async (t) => {
   const { fake, configFile } = await start(t);
-  assert.deepEqual(fake.stream.types, ["model.updated", "config.updated"]);
+  assert.deepEqual(fake.stream.types, [
+    "model.updated",
+    "config.updated",
+    "agent.updated",
+    "plugin.updated",
+  ]);
   await writeFile(configFile, plain("openai/gpt-6-luna"));
   fake.stream.push({
     type: "config.updated",
@@ -633,13 +890,16 @@ test("a pick saved before the server started is used", async (t) => {
   const project = await temporaryProject(t, models);
   t.mock.method(console, "warn", () => undefined);
   const fake = new FakeServer(project.directory);
+  fake.builtIn = ["build"];
   fake.agents = [agent("build", { modelRef: "coding" })];
   fake.models = [...offered, model("local/qwen")];
   const plugin = createServerPlugin(host, {
     watchRetryDelay: 1,
+    startupCheckDelay: 60_000,
     environment: project.environment,
   });
   const first = await plugin.setup(fake.context());
+  fake.activate();
   const { report } = (await fake.handlers.view({})) as ModelConfigView;
   await saveSelection(report.selectionFile, report.worktree, "home");
   if (typeof first === "function") {
@@ -647,6 +907,7 @@ test("a pick saved before the server started is used", async (t) => {
   }
 
   const restarted = new FakeServer(project.directory);
+  restarted.builtIn = fake.builtIn;
   restarted.agents = fake.agents;
   restarted.models = fake.models;
   const second = await plugin.setup(restarted.context());
@@ -655,6 +916,8 @@ test("a pick saved before the server started is used", async (t) => {
       await second();
     }
   });
+  restarted.activate();
+  await restarted.handlers.view({});
   assert.equal(restarted.agentModel("build"), "local/qwen");
 });
 

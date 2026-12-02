@@ -20,16 +20,31 @@ import {
 type Context = Plugin.Context;
 type AgentEditor = Parameters<Parameters<Context["agent"]["transform"]>[0]>[0];
 type EditedAgent = ReturnType<AgentEditor["list"]>[number];
+type Registration = Awaited<ReturnType<Context["agent"]["transform"]>>;
 
 const logPrefix = "model-profiles:";
 
 /** Failed event subscriptions in a row before the plugin stops watching, so a broken stream is not retried forever. */
 export const watchAttemptLimit = 3;
 
+/**
+ * How often the agent transform is moved behind whatever changed the agents after it, within `placementWindow`
+ * milliseconds. Two plugins that both insist on running last would otherwise keep rebuilding the agents.
+ */
+export const placementAttempts = 3;
+export const placementWindow = 10_000;
+
 /** What the plugin takes from the process it runs in; tests supply their own. */
 export interface ServerRuntime {
   /** How long to wait before subscribing to the host's events again after the stream fails or ends. */
   watchRetryDelay: number;
+  /**
+   * How long after setup the first check runs when no event asked for one sooner, in milliseconds; 500 by default.
+   * The host's events announce the end of activation, but a subscription that opens late misses them.
+   */
+  startupCheckDelay?: number;
+  /** The clock the limit on moves is counted with. */
+  now?: () => number;
   /** The server's environment: the profile variable and the directories models.jsonc and the saved picks live in. */
   environment: NodeJS.ProcessEnv;
 }
@@ -45,9 +60,95 @@ interface RefSettings {
   options?: Record<string, unknown>;
 }
 
+/** What a pass of the transform left behind, for checking that nothing changed the agents after it. */
+interface Placed {
+  /** Every agent the pass saw. */
+  seen: ReadonlySet<string>;
+  /** The model the pass set on each agent it gave one, as `modelKey` writes it. */
+  models: ReadonlyMap<string, string>;
+  /** The built-ins models.jsonc names. */
+  builtins: readonly string[];
+  /** Set when the pass could not run, so it says nothing about placement. */
+  failed: boolean;
+}
+
 interface Applied {
   report: ModelProfilesReport;
   settings: ReadonlyMap<string, RefSettings>;
+  placed: Placed;
+}
+
+function modelKey(model: {
+  providerID: string;
+  id: string;
+  variant?: string | undefined;
+}): string {
+  return JSON.stringify([model.providerID, model.id, model.variant ?? null]);
+}
+
+interface ListedAgent {
+  id: string;
+  model: string | undefined;
+  declaresRef: boolean;
+}
+
+/** The agents the host lists, with what the placement check compares. */
+export function readListedAgents(listed: unknown): ListedAgent[] {
+  const agents: unknown = isRecord(listed) ? listed.data : listed;
+  if (!Array.isArray(agents)) {
+    return [];
+  }
+  return (agents as unknown[]).flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.id !== "string") {
+      return [];
+    }
+    const { model, request } = entry;
+    const body = isRecord(request) ? request.body : undefined;
+    return [
+      {
+        id: entry.id,
+        model:
+          isRecord(model) &&
+          typeof model.providerID === "string" &&
+          typeof model.id === "string"
+            ? modelKey({
+                providerID: model.providerID,
+                id: model.id,
+                variant:
+                  typeof model.variant === "string" ? model.variant : undefined,
+              })
+            : undefined,
+        declaresRef: isRecord(body) && Object.hasOwn(body, "modelRef"),
+      },
+    ];
+  });
+}
+
+/**
+ * The agents something changed after the transform's last pass: one that still declares a `modelRef`, a built-in
+ * models.jsonc names that the pass never saw, and one whose model is no longer the one the pass set. The host's own
+ * config is the usual cause, since it registers its agents after every plugin's setup.
+ */
+export function misplacedAgents(
+  listed: readonly ListedAgent[],
+  placed: Placed,
+): string[] {
+  const names = new Set<string>();
+  const models = new Map(listed.map((agent) => [agent.id, agent.model]));
+  for (const agent of listed) {
+    if (
+      agent.declaresRef ||
+      (!placed.seen.has(agent.id) && placed.builtins.includes(agent.id))
+    ) {
+      names.add(agent.id);
+    }
+  }
+  for (const [id, model] of placed.models) {
+    if (models.get(id) !== model) {
+      names.add(id);
+    }
+  }
+  return [...names];
 }
 
 function errorText(error: unknown): string {
@@ -200,6 +301,7 @@ export function applyRefs(
   );
   const resolvedAgents = isRecord(config.agent) ? config.agent : {};
   const settings = new Map<string, RefSettings>();
+  const placedModels = new Map<string, string>();
   const withoutVariant = new Map<
     string,
     { ref: string; variant: string; model: string; agents: string[] }
@@ -231,6 +333,9 @@ export function applyRefs(
         assignment.model,
         offersVariant ? assignment.variant : undefined,
       );
+      if (edited.model !== undefined) {
+        placedModels.set(assignment.agent, modelKey(edited.model));
+      }
     });
     const resolvedAgent = ownValue(resolvedAgents, assignment.agent);
     const options = isRecord(resolvedAgent) ? resolvedAgent.options : undefined;
@@ -264,6 +369,12 @@ export function applyRefs(
       ],
     },
     settings,
+    placed: {
+      seen: new Set(Object.keys(records)),
+      models: placedModels,
+      builtins: loaded ? Object.keys(builtins) : [],
+      failed: false,
+    },
   };
 }
 
@@ -284,6 +395,7 @@ function nothingApplied(
       notices,
     },
     settings: new Map(),
+    placed: { seen: new Set(), models: new Map(), builtins: [], failed: true },
   };
 }
 
@@ -341,6 +453,7 @@ export function createServerPlugin(
   },
 ): Plugin.Plugin {
   const { environment } = runtime;
+  const now = runtime.now ?? Date.now;
   const setup = async (context: Context): Promise<Plugin.Cleanup> => {
     const worktree = worktreeRoot(
       context.location.project.directory,
@@ -363,7 +476,11 @@ export function createServerPlugin(
     const loadInputs = () =>
       loadProfileInputs(host, { configFile, worktree, environment });
     let inputs = await loadInputs();
-    let available = await listAvailable(undefined);
+    /**
+     * Unknown until the first check: the host's own provider plugins register after this setup, so a list read here
+     * could miss the providers its config defines.
+     */
+    let available: AvailableModels | undefined;
     /** What the agents were last reloaded for; undefined when that reload failed. */
     let appliedSignature: string | undefined = inputsSignature(
       inputs,
@@ -373,14 +490,41 @@ export function createServerPlugin(
     /** Set once the event stream has failed too often to keep subscribing; `view` clears it. */
     let watchStopped = false;
     let disposed = false;
+    /** False until the first check has run: what the transform saw before it says little about the config's agents. */
+    let checked = false;
+    /** The transform registration whose passes count; one that was moved does nothing until the host has removed it. */
+    let active = 0;
+    let registered = 0;
+    let registration: Registration | undefined;
+    /** When the transform was last moved, oldest first, within the current window. */
+    let moves: number[] = [];
+    /** The agents something still changes after the transform, once it is no longer moved. */
+    let unplaced: string[] = [];
+    /** Why the transform could not be registered again when it had to move. */
+    let moveProblem: string | undefined;
     /** The problems last logged and last sent to the TUI. Starting without any is not news. */
     let logged = JSON.stringify([]);
     let told = logged;
+    /** The problems the TUI could not be told about, once that failure is logged. */
+    let untold: string | undefined;
     /** Set once the RPC contract is registered: where the TUI hears about problems. */
     const report: { toTui?: (notices: string[]) => Promise<void> } = {};
 
+    const placementNotices = (): string[] => {
+      if (moveProblem !== undefined) {
+        return [
+          `Model Profiles could not move behind ${host.name}'s own agent setup (${moveProblem}), so refs declared in agent definitions may not be applied; opening /model-config tries again.`,
+        ];
+      }
+      return unplaced.length === 0
+        ? []
+        : [
+            `Model refs may not be applied to ${unplaced.join(", ")}: something changes ${host.name}'s agents after Model Profiles, and moving behind it ${placementAttempts} times did not help. Opening /model-config checks again.`,
+          ];
+    };
     const currentNotices = (): string[] => [
       ...applied.report.notices,
+      ...placementNotices(),
       ...(watchStopped
         ? [
             `Model Profiles stopped watching ${host.name} for model and config changes, so refs may be out of date; opening /model-config checks them and starts watching again.`,
@@ -395,7 +539,7 @@ export function createServerPlugin(
     const announce = async (): Promise<void> => {
       const notices = currentNotices();
       const key = JSON.stringify(notices);
-      if (disposed) {
+      if (disposed || !checked) {
         return;
       }
       if (key !== logged) {
@@ -411,22 +555,111 @@ export function createServerPlugin(
       told = key;
       try {
         await report.toTui(notices);
+        untold = undefined;
       } catch (error) {
         if (told === key) {
           told = previous;
         }
-        warn(
-          `Could not tell the TUI about new problems (${errorText(error)}); /model-config still lists them.`,
-        );
+        // The same problems are tried again at every announcement, and the failure is logged once for them.
+        if (untold !== key) {
+          untold = key;
+          warn(
+            `Could not tell the TUI about new problems (${errorText(error)}); /model-config still lists them.`,
+          );
+        }
       }
     };
 
-    /** Makes the host rebuild its agents now, so `applied` is what the current inputs give. */
-    const settle = async (): Promise<void> => {
+    const transformFor =
+      (id: number) =>
+      (editor: AgentEditor): void => {
+        if (id !== active) {
+          return;
+        }
+        try {
+          applied = applyRefs(host, editor, inputs, available);
+        } catch (error) {
+          applied = nothingApplied(inputs, [
+            `Model refs were not applied (${errorText(error)}); agents keep ${host.name}'s models.`,
+          ]);
+          try {
+            for (const agent of editor.list()) {
+              takeModelRef(editor, agent);
+            }
+          } catch {
+            // The agents stay as the host built them.
+          }
+        }
+        queueMicrotask(() => {
+          announce().catch(() => undefined);
+        });
+      };
+
+    /**
+     * Registers the transform again, which puts it behind every transform registered so far, and only then removes
+     * the earlier registration, so there is always one that applies the refs. Answers whether it moved.
+     */
+    const moveLast = async (): Promise<boolean> => {
+      const previous = { id: active, registration };
+      registered += 1;
+      active = registered;
       try {
-        await context.agent.list();
+        registration = await context.agent.transform(transformFor(active));
       } catch (error) {
-        warn(`Could not read ${host.name}'s agents (${errorText(error)}).`);
+        active = previous.id;
+        moveProblem = errorText(error);
+        try {
+          // The registration that stays did nothing in a build made meanwhile.
+          await context.agent.reload();
+        } catch (reloadError) {
+          warn(
+            `Could not rebuild ${host.name}'s agents (${errorText(reloadError)}); refs apply at the next rebuild.`,
+          );
+        }
+        return false;
+      }
+      moveProblem = undefined;
+      try {
+        await previous.registration?.dispose();
+      } catch (error) {
+        warn(
+          `Could not remove the agent step that was moved (${errorText(error)}); it stays registered and does nothing.`,
+        );
+      }
+      return true;
+    };
+
+    /**
+     * Makes the host rebuild its agents, so `applied` is what the current inputs give, and checks that nothing
+     * changed them after the transform. When something did, the transform moves behind it.
+     */
+    const verifyPlacement = async (): Promise<void> => {
+      while (!disposed) {
+        let listed: ReturnType<typeof readListedAgents>;
+        try {
+          listed = readListedAgents(await context.agent.list());
+        } catch (error) {
+          warn(`Could not read ${host.name}'s agents (${errorText(error)}).`);
+          return;
+        }
+        const misplaced = applied.placed.failed
+          ? []
+          : misplacedAgents(listed, applied.placed);
+        if (misplaced.length === 0) {
+          unplaced = [];
+          moveProblem = undefined;
+          return;
+        }
+        const windowStart = now() - placementWindow;
+        moves = moves.filter((moved) => moved > windowStart);
+        if (moves.length >= placementAttempts) {
+          unplaced = misplaced;
+          return;
+        }
+        moves.push(now());
+        if (!(await moveLast())) {
+          return;
+        }
       }
     };
 
@@ -451,7 +684,10 @@ export function createServerPlugin(
 
     let refreshing: Promise<void> | undefined;
     let refreshRequested = false;
-    /** Reads the inputs again and reloads the agents when they changed. Requests made meanwhile share one more pass. */
+    /**
+     * One check: reads the inputs again, reloads the agents when they changed, verifies the transform's placement
+     * and reports what changed. Requests made meanwhile share one more pass.
+     */
     const refresh = (): Promise<void> => {
       refreshRequested = true;
       refreshing ??= (async () => {
@@ -465,6 +701,9 @@ export function createServerPlugin(
                 `Could not refresh model refs (${errorText(error)}); the last ones stay applied.`,
               );
             }
+            await verifyPlacement();
+            checked = true;
+            await announce();
           }
         } finally {
           refreshing = undefined;
@@ -529,11 +768,20 @@ export function createServerPlugin(
       while (!stopped() && failures < watchAttemptLimit) {
         try {
           for await (const event of context.event.subscribe({
-            types: ["model.updated", "config.updated"],
+            types: [
+              "model.updated",
+              "config.updated",
+              "agent.updated",
+              "plugin.updated",
+            ],
             signal: watch.signal,
           })) {
             failures = 0;
             if (sameLocation(context.location, event.location)) {
+              if (event.type === "plugin.updated") {
+                // A changed plugin set registers the host's transforms again, behind this one.
+                moves = [];
+              }
               refreshInBackground();
             }
           }
@@ -561,16 +809,16 @@ export function createServerPlugin(
         // Nothing in the loop is expected to throw; if it does, the plugin says it stopped watching.
         warn(`Stopped watching ${host.name}'s events (${errorText(error)}).`);
         watchStopped = true;
+        announce().catch(() => undefined);
       });
     };
 
-    const registration = await context.rpc.register(modelProfilesRpc, {
+    const rpc = await context.rpc.register(modelProfilesRpc, {
       view: async () => {
         if (watchStopped && !disposed) {
           startWatching();
         }
         await refresh();
-        await settle();
         return view();
       },
       select: async (input): Promise<SelectResult> => {
@@ -586,36 +834,25 @@ export function createServerPlugin(
           return { view: view(), error: errorText(error) };
         }
         await refresh();
-        await settle();
         return { view: view() };
       },
     });
-    report.toTui = (notices) =>
-      registration.events.emit("changed", { notices });
-    // Registered last, so the first build already has somewhere to report to.
-    await context.agent.transform((editor) => {
-      try {
-        applied = applyRefs(host, editor, inputs, available);
-      } catch (error) {
-        applied = nothingApplied(inputs, [
-          `Model refs were not applied (${errorText(error)}); agents keep ${host.name}'s models.`,
-        ]);
-        try {
-          for (const agent of editor.list()) {
-            takeModelRef(editor, agent);
-          }
-        } catch {
-          // The agents stay as the host built them.
-        }
-      }
-      queueMicrotask(() => {
-        announce().catch(() => undefined);
-      });
-    });
+    report.toTui = (notices) => rpc.events.emit("changed", { notices });
+    // Watching starts before the transform is registered, so the events the host publishes when activation ends,
+    // once its own config has registered behind this plugin, are not missed.
     startWatching();
+    registered += 1;
+    active = registered;
+    registration = await context.agent.transform(transformFor(active));
+    // A subscription that opened too late for those events still gets its first check.
+    const startupCheck = setTimeout(
+      refreshInBackground,
+      runtime.startupCheckDelay ?? 500,
+    );
 
     return () => {
       disposed = true;
+      clearTimeout(startupCheck);
       watch.abort();
     };
   };

@@ -17,7 +17,7 @@ export interface FakeAgent {
   };
 }
 
-/** An agent as OpenCode builds it from its config: a declared `modelRef` sits in the request body. */
+/** An agent as OpenCode's config defines it: a declared `modelRef` sits in the request body. */
 export function agent(
   id: string,
   given: { model?: string; variant?: string; modelRef?: unknown } = {},
@@ -126,23 +126,61 @@ interface RequestEvent {
   options: Record<string, unknown>;
 }
 
-/** The parts of OpenCode's server a plugin sees, with what a test needs to drive and inspect them. */
+interface Registered {
+  run: Transform;
+}
+
+/**
+ * The parts of OpenCode's server a plugin sees, with what a test needs to drive and inspect them. As in OpenCode, a
+ * rebuild replays the transforms in the order they were registered, and the transform that adds the config's agents
+ * is registered after every plugin's setup (`activate`).
+ */
 export class FakeServer {
-  /** The agents OpenCode builds before plugins edit them; each rebuild starts from fresh copies. */
+  /** The agents OpenCode has before any config: its built-ins, which exist when the plugin's setup runs. */
+  builtIn: string[] = [];
+  /** The agents OpenCode's config defines or changes; its own transform adds them, after the plugin's setup. */
   agents: FakeAgent[] = [];
+  /** Agents the config disables, which its transform removes. */
+  removed: string[] = [];
+  /** Another plugin that insists on running last: applied after every registered transform. */
+  alwaysLast: Transform | undefined;
   /** What `model.list()` answers; an Error is thrown instead. */
   models: unknown = [];
   readonly streams: FakeStream[] = [];
   readonly emitted: { name: string; data: unknown }[] = [];
   reloads = 0;
   builds = 0;
+  modelLists = 0;
+  /** How often a plugin registered an agent transform, the first time included. */
+  registrations = 0;
+  disposals = 0;
+  /** Set to make the next registrations or disposals of an agent transform fail. */
+  transformFailure: string | undefined;
+  disposeFailure: string | undefined;
   /** Set to make the next agent builds fail inside the editor. */
   editorFailure: string | undefined;
   subscribeFailure: string | undefined;
   emitFailure: string | undefined;
   reloadFailure: string | undefined;
+  listFailure: string | undefined;
   handlers: Record<string, (input: unknown) => Promise<unknown>> = {};
-  private readonly transforms: Transform[] = [];
+  private readonly transforms: Registered[] = [];
+  private readonly config: Registered = {
+    run: (editor) => {
+      for (const entry of structuredClone(this.agents)) {
+        if (this.removed.includes(entry.id)) {
+          editor.remove(entry.id);
+          continue;
+        }
+        editor.update(entry.id, (edited) => {
+          if (entry.model !== undefined) {
+            edited.model = entry.model;
+          }
+          Object.assign(edited.request.body, entry.request.body);
+        });
+      }
+    },
+  };
   private readonly hooks = new Map<string, ((event: RequestEvent) => void)[]>();
   private built: Map<string, FakeAgent> | undefined;
   readonly directory: string;
@@ -153,13 +191,39 @@ export class FakeServer {
     this.options = options;
   }
 
+  /**
+   * Ends the activation the plugin's setup was part of: OpenCode registers its config's agents and says its plugins
+   * changed.
+   */
+  activate(given: { silent?: boolean } = {}): void {
+    const index = this.transforms.indexOf(this.config);
+    if (index !== -1) {
+      this.transforms.splice(index, 1);
+    }
+    this.transforms.push(this.config);
+    this.built = undefined;
+    if (given.silent !== true) {
+      this.streams.at(-1)?.push({
+        type: "plugin.updated",
+        location: { directory: this.directory },
+      });
+    }
+  }
+
+  /** OpenCode's config changed its agents: it rebuilds them and says so. */
+  agentsChanged(): void {
+    this.built = undefined;
+    this.streams.at(-1)?.push({
+      type: "agent.updated",
+      location: { directory: this.directory },
+    });
+  }
+
   /** The agents as OpenCode uses them, rebuilt if a reload discarded them. */
   current(): Map<string, FakeAgent> {
     if (this.built === undefined) {
       this.builds += 1;
-      const agents = new Map(
-        structuredClone(this.agents).map((entry) => [entry.id, entry]),
-      );
+      const agents = new Map(this.builtIn.map((id) => [id, agent(id)]));
       const failure = this.editorFailure;
       const fail = (): never => {
         throw new Error(failure);
@@ -176,9 +240,10 @@ export class FakeServer {
           agents.delete(id);
         },
       };
-      for (const transform of this.transforms) {
-        transform(editor);
+      for (const transform of [...this.transforms]) {
+        transform.run(editor);
       }
+      this.alwaysLast?.(editor);
       this.built = agents;
     }
     return this.built;
@@ -224,6 +289,7 @@ export class FakeServer {
       options: this.options,
       model: {
         list: async () => {
+          this.modelLists += 1;
           if (this.models instanceof Error) {
             throw this.models;
           }
@@ -231,9 +297,27 @@ export class FakeServer {
         },
       },
       agent: {
-        transform: async (transform: Transform) => {
-          this.transforms.push(transform);
+        transform: async (run: Transform) => {
+          if (this.transformFailure !== undefined) {
+            throw new Error(this.transformFailure);
+          }
+          const registered = { run };
+          this.registrations += 1;
+          this.transforms.push(registered);
           this.built = undefined;
+          return {
+            dispose: async () => {
+              if (this.disposeFailure !== undefined) {
+                throw new Error(this.disposeFailure);
+              }
+              this.disposals += 1;
+              const index = this.transforms.indexOf(registered);
+              if (index !== -1) {
+                this.transforms.splice(index, 1);
+                this.built = undefined;
+              }
+            },
+          };
         },
         reload: async () => {
           if (this.reloadFailure !== undefined) {
@@ -242,7 +326,12 @@ export class FakeServer {
           this.reloads += 1;
           this.built = undefined;
         },
-        list: async () => [...this.current().values()],
+        list: async () => {
+          if (this.listFailure !== undefined) {
+            throw new Error(this.listFailure);
+          }
+          return { data: structuredClone([...this.current().values()]) };
+        },
       },
       session: {
         hook: async (name: string, callback: (event: RequestEvent) => void) => {

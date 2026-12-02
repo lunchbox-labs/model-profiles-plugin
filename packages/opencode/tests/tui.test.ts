@@ -666,12 +666,15 @@ test("a pick made in the TUI reaches the server plugin and changes the agents' m
   );
   t.mock.method(console, "warn", () => undefined);
   const fake = new FakeServer(project.directory);
+  fake.builtIn = ["build"];
   fake.agents = [agent("build", { modelRef: "coding" })];
   fake.models = [model("openai/gpt-6-luna"), model("anthropic/claude-opus")];
   const stopServer = await createServerPlugin(host, {
     watchRetryDelay: 1,
+    startupCheckDelay: 60_000,
     environment: project.environment,
   }).setup(fake.context());
+  fake.activate();
   t.after(async () => {
     if (typeof stopServer === "function") {
       await stopServer();
@@ -684,6 +687,8 @@ test("a pick made in the TUI reaches the server plugin and changes the agents' m
       prepared.select = (input) => fake.handlers.select(input);
     },
   });
+  // The view the TUI part reads when it starts is also the server part's first check.
+  await fake.handlers.view({});
   assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
 
   tui.press("model-profiles.config");
