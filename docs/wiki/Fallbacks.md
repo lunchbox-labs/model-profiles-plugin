@@ -1,6 +1,6 @@
 # Fallbacks
 
-This page describes the OpenCode package; [Fallbacks on Kilo](Usage#fallbacks-on-kilo) covers Kilo CLI, which saves availability between starts and moves prompts off unavailable models.
+This page describes the OpenCode package. [Configuration problems](#configuration-problems) and the TUI's toasts apply to Kilo CLI as written; [Fallbacks on Kilo](Usage#fallbacks-on-kilo) covers the rest, since Kilo saves availability between starts, moves prompts off unavailable models and does not check variants.
 
 ## Configuration problems
 
@@ -14,8 +14,10 @@ The plugin checks refs against the models OpenCode lists, and checks again when 
 
 If the plugin cannot follow OpenCode's changes any longer (its event subscription failed three times in a row), it says so as a problem of its own. Refs then stay as they were until `/model-config` is opened, which checks them and starts following changes again.
 
-OpenCode 2 chooses each session's model itself, so the plugin does not move a prompt from one model to another. A session that was started on a ref's model keeps that model when the ref changes or its provider disconnects, and OpenCode reports the model as unavailable if it is.
+OpenCode 2 chooses each session's model itself, so the plugin does not move a prompt from one model to another. A session that was started on a ref's model keeps that model when `models.jsonc` changes the ref or its provider disconnects, and OpenCode reports the model as unavailable if it is. Only a pick in `/model-config` moves a session, and only the one it is made in (see [Profiles](Profiles#pick-a-profile)).
 
 ## Toasts and logs
 
-The TUI shows a warning toast with the first new problem and how many more there are. A problem is toasted once per launch, and again after it went away and came back; `/model-config` lists all current ones. The server part logs each problem as a warning in OpenCode's server log when the set of problems changes, which is the only trace for a client without the TUI part, such as `opencode run`.
+The TUI shows a warning toast with the first new problem and how many more there are. A problem is toasted once per launch, and again after it went away and came back. `/model-config` lists every current problem under **Problems**, each with its full text.
+
+The server part also writes each problem to its standard error when the set of problems changes. That is not OpenCode's log file: the lines show in the terminal of a server you run in the foreground with `opencode serve`, and the shared background service discards them. A client without the TUI part, such as `opencode run`, therefore shows no problems; check `/model-config` in the TUI.

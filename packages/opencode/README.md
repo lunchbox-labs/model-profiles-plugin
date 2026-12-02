@@ -2,7 +2,7 @@
 
 Choose agent models by name: give each agent a `modelRef`, map refs to models in one `models.jsonc`, and switch between profiles of concrete models per worktree with `/model-config`.
 
-Requires Node **22.18+** and OpenCode **2.4.3 or newer** in the 2.4 line. Version 1 requires OpenCode 2; 0.3.x is the last release for OpenCode 1. For Kilo CLI, use [@lunchbox-labs/kilo-model-profiles](https://www.npmjs.com/package/@lunchbox-labs/kilo-model-profiles) instead.
+Requires OpenCode **2.4.3 or newer** in the 2.4 line. Version 1 requires OpenCode 2; 0.3.x is the last release for OpenCode 1. For Kilo CLI, use [@lunchbox-labs/kilo-model-profiles](https://www.npmjs.com/package/@lunchbox-labs/kilo-model-profiles) instead.
 
 ## Install
 
@@ -12,21 +12,21 @@ Add the package to `plugins` in `opencode.jsonc`. The one entry loads the server
 { "plugins": ["@lunchbox-labs/opencode-model-profiles"] }
 ```
 
-[Changes in 1.0](https://github.com/lunchbox-labs/model-profiles-plugin/wiki/Usage#changes-in-10) lists what differs from 0.3.
+[Changes in 1.0 on OpenCode](https://github.com/lunchbox-labs/model-profiles-plugin/wiki/Usage#changes-in-10-on-opencode) lists what differs from 0.3.
 
 ## Quick start
 
-Set `modelRef` in an agent's Markdown frontmatter:
+Declare `modelRef` in an agent's request body, in `opencode.jsonc` or in Markdown frontmatter:
 
-```markdown
----
-description: Plans and implements changes
-mode: primary
-modelRef: reasoning
----
+```jsonc
+{
+  "agents": {
+    "reviewer": { "request": { "body": { "modelRef": "reasoning" } } },
+  },
+}
 ```
 
-An agent written with OpenCode 2's own fields (`permissions`, `request`, `system` or `disabled`), or an entry under `agents` in `opencode.jsonc`, declares it as `request.body.modelRef` instead; [Usage](https://github.com/lunchbox-labs/model-profiles-plugin/wiki/Usage#name-the-model-an-agent-uses) shows both.
+A top-level `modelRef` is read only in agents OpenCode still reads in its older format, such as 0.3-era Markdown agents; [Usage](https://github.com/lunchbox-labs/model-profiles-plugin/wiki/Usage#name-the-model-an-agent-uses) has the rule.
 
 Map refs to models, and any settings to send with them, in `models.jsonc` in OpenCode's global config directory (`~/.config/opencode` by default), with optional profiles that override them:
 
@@ -45,7 +45,7 @@ Map refs to models, and any settings to send with them, in `models.jsonc` in Ope
 }
 ```
 
-Run `/model-config` to pick a profile for the current worktree; it applies at once, without a restart. Problems in the configuration never stop OpenCode: affected agents keep the model OpenCode would give them, and the TUI shows a toast saying why. [Fallbacks](https://github.com/lunchbox-labs/model-profiles-plugin/wiki/Fallbacks) covers models OpenCode does not offer.
+Run `/model-config` to pick a profile for the current worktree. It applies without a restart to new sessions and subagents, and to the session you pick it in unless you chose that session's model by hand; [Profiles](https://github.com/lunchbox-labs/model-profiles-plugin/wiki/Profiles#pick-a-profile) has the details. Problems in the configuration never stop OpenCode: affected agents keep the model OpenCode would give them, and the TUI shows a toast saying why. [Fallbacks](https://github.com/lunchbox-labs/model-profiles-plugin/wiki/Fallbacks) covers models OpenCode does not offer.
 
 ## Documentation
 
