@@ -16,7 +16,7 @@ If the plugin cannot follow OpenCode's changes any longer (its event subscriptio
 
 The plugin applies refs after OpenCode has set up the config's agents. When something still changes the agents after it, usually another plugin that also sets agent models, or when OpenCode refuses to let it move behind that, it reports which agents may not get their refs; opening `/model-config` checks again.
 
-Right after OpenCode starts a project, the first prompt waits up to two seconds for the plugin's first check. That cannot change the model of a prompt sent from the TUI, which stores the session's model before the prompt reaches the plugin. It makes sure the first request reads the checked agents and their ref settings, and that a client that stores no model for the session gets its agent's checked model.
+Right after OpenCode starts a project, the first prompt waits up to two seconds for the plugin's first check. A new session from the TUI still starts on the model the composer shows.
 
 OpenCode 2 chooses each session's model itself, so the plugin does not move a prompt from one model to another. A session that was started on a ref's model keeps that model when `models.jsonc` changes the ref or its provider disconnects, and OpenCode reports the model as unavailable if it is. Only a pick in `/model-config` moves a session, and only the one it is made in; picking the current profile again in a session moves it to the edited ref's model (see [Profiles](Profiles#pick-a-profile)).
 

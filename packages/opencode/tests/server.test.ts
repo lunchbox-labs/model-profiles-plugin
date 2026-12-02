@@ -693,6 +693,80 @@ test("providers that register after the grace timer are checked once OpenCode sa
   assert.equal(fake.agentModel("build"), undefined);
 });
 
+test("nothing is announced before OpenCode's activation ended or the grace timer ran out", async (t) => {
+  const { fake } = await start(t, {
+    activate: false,
+    startupCheckDelay: 1,
+    activationGrace: 60_000,
+    agents: [agent("build", { modelRef: "coding" }), agent("title")],
+  });
+  // The startup check builds the agents and finds a problem while OpenCode still activates its own plugins.
+  await eventually(() => fake.builds > 0, "the startup check did not run");
+  await pause();
+  assert.equal(fake.emitted.length, 0);
+
+  fake.activate();
+  await eventually(
+    () => fake.emitted.length > 0,
+    "the problem was not announced once activation ended",
+  );
+  assert.match(
+    JSON.stringify(fake.emitted.at(-1)?.data),
+    /builtins\.explore is ignored/,
+  );
+});
+
+test("problems that do not rest on OpenCode's model list are announced once the grace timer ran out", async (t) => {
+  const { fake, warnings } = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 1,
+    prepare: (prepared) => {
+      prepared.subscribeFailure = "events are unavailable";
+    },
+  });
+  // No event and no prompt ever says activation ended, and watching stops.
+  await eventually(
+    () => fake.emitted.length > 0,
+    "the TUI was not told that watching stopped",
+  );
+  assert.deepEqual(fake.emitted, [
+    { name: "changed", data: { notices: [stoppedWatching] } },
+  ]);
+  assert.ok(warnings().includes(`model-profiles: ${stoppedWatching}`));
+  assert.equal(fake.modelLists, 0);
+});
+
+test("a pick before OpenCode's model list is trusted moves no session", async (t) => {
+  const { fake, select } = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 1,
+  });
+  const opus = { providerID: "anthropic", id: "claude-opus" };
+  fake.sessions.set("ses_build", { agent: "build", model: opus });
+  // "home" names a model OpenCode does not offer, which an unchecked pass applies all the same.
+  const early = await select({ profile: "home", sessionID: "ses_build" });
+  assert.equal(early.view.report.profile, "home");
+  assert.equal(fake.agentModel("build"), "local/qwen");
+  assert.equal(Object.hasOwn(early, "session"), false);
+  assert.deepEqual(fake.sessions.get("ses_build")?.model, opus);
+  assert.equal(fake.modelLists, 0);
+
+  // Once OpenCode says its models changed, the list counts and a pick moves the session.
+  fake.stream.push({
+    type: "model.updated",
+    location: { directory: fake.directory },
+  });
+  await eventually(
+    () => fake.modelLists > 0,
+    "the models were not read once OpenCode said they changed",
+  );
+  const later = await select({ profile: null, sessionID: "ses_build" });
+  assert.deepEqual(later.session, { switched: "openai/gpt-6-luna" });
+  assert.equal(fake.switches.length, 1);
+});
+
 test("a prompt is word enough that activation ended, without the grace timer", async (t) => {
   const { fake } = await start(t, {
     settle: false,

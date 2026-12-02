@@ -574,20 +574,23 @@ export function createServerPlugin(
     let watchStopped = false;
     let disposed = false;
     /**
-     * False until a check has run with a model list that counts: what the transform and the model list showed before
-     * says little about the config's agents and providers, so no problem is announced from it, and the models the
-     * transform applied are not remembered.
+     * False until a check has run with a model list that counts. Until then every ref applies, whatever OpenCode
+     * offers, so the models the transform applied are not remembered and a pick moves no session.
      */
     let checked = false;
     /**
      * Set once the RPC methods stop waiting for the host's activation: its model list became trusted, or the grace
-     * period ran out. Its own plugins register their providers and agents after this setup.
+     * period ran out. Its own plugins register their providers and agents after this setup, so no problem is
+     * announced before; availability is read only once the list is trusted, so nothing announced after claims a
+     * provider is missing before then.
      */
     let settled = false;
     /**
-     * Set once the host's model list holds its config's providers: it said activation ended (`plugin.updated`),
-     * admitted a prompt, which it does only after activation, or said its models changed. The grace period alone
-     * does not set it, since a slow activation can still be registering providers when it runs out.
+     * Set once the host's model list holds its config's providers: it said its plugin set changed
+     * (`plugin.updated`, at the end of the activation that changed it), said its models changed (`model.updated`,
+     * which follows every activation that ran its provider plugins again, though the plugin set may be unchanged), or
+     * admitted a prompt, which it does only after activation. The grace period alone does not set it, since a slow
+     * activation can still be registering providers when it runs out.
      */
     let listTrusted = false;
     const waiting = { settled: () => undefined, checked: () => undefined };
@@ -670,7 +673,7 @@ export function createServerPlugin(
     const announce = async (): Promise<void> => {
       const notices = currentNotices();
       const key = JSON.stringify(notices);
-      if (disposed || !checked) {
+      if (disposed || !settled) {
         return;
       }
       if (key !== logged) {
@@ -1083,10 +1086,12 @@ export function createServerPlugin(
           return { view: view(), notApplied: refreshProblem };
         }
         const sessionID = readSelectSession(input);
-        // While the profile variable decides the profile, the pick changed nothing that is applied.
+        // While the profile variable decides the profile, the pick changed nothing that is applied; before the first
+        // check with a trusted list, a ref may be applied whose model OpenCode does not offer.
         const session =
           sessionID === undefined ||
           disposed ||
+          !checked ||
           applied.report.environmentProfile !== undefined
             ? undefined
             : await followPick(sessionID, before);
