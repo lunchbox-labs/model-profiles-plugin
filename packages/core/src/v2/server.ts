@@ -13,8 +13,10 @@ import { clearSelection, saveSelection, worktreeRoot } from "../selection.ts";
 import {
   type ModelConfigView,
   type SelectResult,
+  type SessionOutcome,
   modelProfilesRpc,
   readSelectInput,
+  readSelectSession,
 } from "./rpc.ts";
 
 type Context = Plugin.Context;
@@ -72,17 +74,39 @@ interface Placed {
   failed: boolean;
 }
 
-interface Applied {
-  report: ModelProfilesReport;
-  settings: ReadonlyMap<string, RefSettings>;
-  placed: Placed;
-}
-
-function modelKey(model: {
+/** A model as the host names one for an agent or a session. */
+interface ModelChoice {
   providerID: string;
   id: string;
   variant?: string | undefined;
-}): string {
+}
+
+interface Applied {
+  report: ModelProfilesReport;
+  settings: ReadonlyMap<string, RefSettings>;
+  /** The model each agent got from its ref. */
+  models: ReadonlyMap<string, ModelChoice>;
+  placed: Placed;
+}
+
+/** Whether two models are the same choice. The host stores "no variant" either way, so `default` equals none. */
+function sameChoice(left: ModelChoice, right: ModelChoice): boolean {
+  const variant = (model: ModelChoice) =>
+    model.variant === undefined || model.variant === "default"
+      ? null
+      : model.variant;
+  return (
+    left.providerID === right.providerID &&
+    left.id === right.id &&
+    variant(left) === variant(right)
+  );
+}
+
+function choiceLabel(model: ModelChoice): string {
+  return `${model.providerID}/${model.id}${model.variant === undefined || model.variant === "default" ? "" : `#${model.variant}`}`;
+}
+
+function modelKey(model: ModelChoice): string {
   return JSON.stringify([model.providerID, model.id, model.variant ?? null]);
 }
 
@@ -307,6 +331,7 @@ export function applyRefs(
   const resolvedAgents = isRecord(config.agent) ? config.agent : {};
   const settings = new Map<string, RefSettings>();
   const placedModels = new Map<string, string>();
+  const models = new Map<string, ModelChoice>();
   const withoutVariant = new Map<
     string,
     { ref: string; variant: string; model: string; agents: string[] }
@@ -340,6 +365,13 @@ export function applyRefs(
       );
       if (edited.model !== undefined) {
         placedModels.set(assignment.agent, modelKey(edited.model));
+        models.set(assignment.agent, {
+          providerID: edited.model.providerID,
+          id: edited.model.id,
+          ...(edited.model.variant === undefined
+            ? {}
+            : { variant: edited.model.variant }),
+        });
       }
     });
     const resolvedAgent = ownValue(resolvedAgents, assignment.agent);
@@ -374,6 +406,7 @@ export function applyRefs(
       ],
     },
     settings,
+    models,
     placed: {
       seen: new Set(Object.keys(records)),
       models: placedModels,
@@ -400,6 +433,7 @@ function nothingApplied(
       notices,
     },
     settings: new Map(),
+    models: new Map(),
     placed: { seen: new Set(), models: new Map(), builtins: [], failed: true },
   };
 }
@@ -735,6 +769,55 @@ export function createServerPlugin(
         : { defaultProfile: inputs.loaded.document.defaultProfile }),
     });
 
+    /**
+     * Moves the session a pick was made in onto the model the new selection gives its agent, when the session still
+     * runs on the model the previous selection gave it. A session on any other model was put there by hand and
+     * keeps it. Answers what happened, or nothing when the session's agent has no ref to follow.
+     */
+    const followPick = async (
+      sessionID: string,
+      before: ReadonlyMap<string, ModelChoice>,
+    ): Promise<SessionOutcome | undefined> => {
+      try {
+        const session = await context.session.get({ sessionID });
+        const stored = session.model;
+        const previous =
+          session.agent === undefined ? undefined : before.get(session.agent);
+        const next =
+          session.agent === undefined
+            ? undefined
+            : applied.models.get(session.agent);
+        if (next === undefined) {
+          return stored === undefined || previous === undefined
+            ? undefined
+            : { kept: choiceLabel(stored), chosen: false };
+        }
+        if (stored === undefined) {
+          // A session without a model of its own runs on its agent's.
+          return previous !== undefined && sameChoice(previous, next)
+            ? { same: choiceLabel(next) }
+            : { switched: choiceLabel(next) };
+        }
+        if (sameChoice(stored, next)) {
+          return { same: choiceLabel(next) };
+        }
+        if (previous === undefined || !sameChoice(stored, previous)) {
+          return { kept: choiceLabel(stored), chosen: previous !== undefined };
+        }
+        await context.session.switchModel({
+          sessionID,
+          model: {
+            providerID: next.providerID,
+            id: next.id,
+            ...(next.variant === undefined ? {} : { variant: next.variant }),
+          },
+        });
+        return { switched: choiceLabel(next) };
+      } catch (error) {
+        return { failed: errorText(error) };
+      }
+    };
+
     const watch = new AbortController();
     const stopped = (): boolean => watch.signal.aborted;
     /** Waits before the next subscription, or until the plugin is disposed. */
@@ -820,6 +903,7 @@ export function createServerPlugin(
         if (choice === undefined) {
           return { view: view(), error: "The pick names no profile." };
         }
+        const before = applied.models;
         try {
           await (choice.kind === "save"
             ? saveSelection(inputs.selectionFile, worktree, choice.profile)
@@ -828,11 +912,17 @@ export function createServerPlugin(
           return { view: view(), error: errorText(error) };
         }
         await refresh();
+        if (refreshProblem !== undefined) {
+          return { view: view(), notApplied: refreshProblem };
+        }
+        const sessionID = readSelectSession(input);
+        const session =
+          sessionID === undefined || disposed
+            ? undefined
+            : await followPick(sessionID, before);
         return {
           view: view(),
-          ...(refreshProblem === undefined
-            ? {}
-            : { notApplied: refreshProblem }),
+          ...(session === undefined ? {} : { session }),
         };
       },
     });

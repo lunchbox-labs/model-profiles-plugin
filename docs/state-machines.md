@@ -152,7 +152,7 @@ stateDiagram-v2
 
 ### Problem announcements
 
-`announce` runs after every transform run, at the end of every refresh pass and when the watcher stops. It does nothing until the first check has run (`checked`): what the transform saw before OpenCode's config registered says little about the config's agents. `logged` and `told` hold the notice lists last written to the server log and last emitted to the TUI as the RPC event `changed`; both start as the empty list, so a start without problems announces nothing.
+`announce` runs after every transform run, at the end of every refresh pass and when the watcher stops. It does nothing until the first check has run (`checked`): what the transform saw before OpenCode's config registered says little about the config's agents. `logged` and `told` hold the notice lists last written to the server's standard error and last emitted to the TUI as the RPC event `changed`; both start as the empty list, so a start without problems announces nothing.
 
 - A notice list equal to `logged` is not logged again, and one equal to `told` is not emitted again, so replays of the transform with the same result are silent.
 - A failed emit leaves `told` as it was, so the next announcement sends the list again; the failure is logged once for the same list (`untold`). Until then the TUI still gets the problems from the `view` method whenever `/model-config` opens.
@@ -197,6 +197,31 @@ stateDiagram-v2
     Stopped --> [*]: plugin disposed
 ```
 
+### The session a pick was made in
+
+OpenCode stores each session's model and uses it before the agent's, so a rebuilt agent alone does not change a session that already exists. The TUI sends the id of the session on screen with `select` (`ui.router.current()`; none on the home screen), and after the refresh `followPick` in `packages/core/src/v2/server.ts` compares three models for the session's agent: the one the previous selection applied (`applied.models` as it was before the selection was written), the one the new selection applies, and the one the session stores. The `default` variant counts as no variant, as it does in OpenCode. The answer's `session` field says what happened, and the TUI's toast repeats it:
+
+- No session id, a session without a stored agent, or an agent neither selection gives a model: no `session` field, and nothing is switched.
+- The session stores no model: it runs on its agent's, so it is `switched` (or `same`) without a call.
+- The stored model is what the new selection applies: `same`.
+- The stored model is what the previous selection applied and the new one differs: `ctx.session.switchModel`, then `switched`. OpenCode publishes the change, and the TUI's composer takes the session's stored model unless the user has an unsent model choice for it.
+- The stored model is anything else: `kept` with `chosen`, since only a person or another tool put it there. Also `kept`, without `chosen`, when the previous selection applied no model to the agent, or when the new one applies none.
+- Reading or switching the session throws: `failed` with the reason. The pick itself stays saved and applied.
+- A pick that is `notApplied` moves nothing, and neither does one made after the plugin was disposed.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Comparing: select names a session, pick applied
+    Comparing --> [*]: agent unknown or without a model in both selections, no answer
+    Comparing --> [*]: session stores no model, switched or same
+    Comparing --> [*]: stored model is the new selection's, same
+    Comparing --> Switching: stored model is the previous selection's
+    Comparing --> [*]: stored model is another one, kept
+    Comparing --> [*]: session cannot be read, failed
+    Switching --> [*]: switched
+    Switching --> [*]: OpenCode refuses, failed
+```
+
 ### /model-config flow
 
 One flow runs at a time: `flow` is a revision that each open increments, and every step checks it and `disposed` before acting, so a slower earlier open, or one in progress when the plugin is disposed, opens nothing.
@@ -204,7 +229,7 @@ One flow runs at a time: `flow` is a revision that each open increments, and eve
 - Open calls the `view` RPC method. If the call throws or its answer cannot be read, a warning toast names the reason and the config key to check, and the flow ends.
 - The list, a ref's details and a value are OpenCode dialogs. OpenCode shows one dialog at a time and resolves a select dialog with nothing both when the user presses Escape and when another dialog replaces it. The flow cannot tell these apart, and opening its own dialog again would close the other one, so either ends the whole flow. Going back is explicit: the **Back** action (left arrow) or the **← Back** row from a ref's details, and Enter from a value. The action closes the dialog itself after marking that it went back, since an action leaves a select dialog open.
 - A value is shown by the [value view](#value-view). When there is no viewer or it fails to load, the value is toasted and the flow continues at the row it came from.
-- A profile, Defaults only or Follow defaultProfile row ends the flow and calls the `select` RPC method. Its answer is toasted: the profile in use with any new problems, that the choice is saved but not applied yet when the server could not rebuild its agents (`notApplied`), that the choice is saved while the profile variable still applies to this server, or why it could not be saved (the server's error, a call that threw, or an unreadable answer). A failed pick changes nothing; the user picks again.
+- A profile, Defaults only or Follow defaultProfile row ends the flow and calls the `select` RPC method. Its answer is toasted: the profile in use, what the pick did to [the session it was made in](#the-session-a-pick-was-made-in) and any new problems; that the choice is saved but not applied yet when the server could not rebuild its agents (`notApplied`), that the choice is saved while the profile variable still applies to this server, or why it could not be saved (the server's error, a call that threw, or an unreadable answer). A failed pick changes nothing; the user picks again.
 
 ```mermaid
 stateDiagram-v2
@@ -222,7 +247,8 @@ stateDiagram-v2
     Value --> RefDetails: viewer missing or failed, value toasted, from a detail
     Value --> List: viewer missing or failed, value toasted, from a fallback
     List --> Picking: profile, Defaults only or Follow defaultProfile
-    Picking --> Closed: saved and applied, "Using" toast
+    Picking --> Closed: saved and applied, "Using" toast that says what the session on screen does
+    Picking --> Closed: saved and applied, session not switched, warning toast
     Picking --> Closed: saved, agents not rebuilt, "not applied yet" toast
     Picking --> Closed: saved, profile variable still applies, toast
     Picking --> Closed: not saved, warning toast
@@ -258,8 +284,8 @@ stateDiagram-v2
 ### Error containment
 
 - The transform and the session hooks are wrapped whole, so a failure leaves OpenCode's own agents and request settings in place.
-- The RPC methods never throw: `view` always answers with the current view, and `select` answers with `error` set.
-- Background work (`refresh`, `announce`, the watcher) reports its own failures to the server log and ends in a rejection handler. If the watcher loop itself throws, it logs and sets `watchStopped`, the same exit as repeated stream failures.
+- The RPC methods never throw: `view` always answers with the current view, and `select` answers with `error` set, or with `session.failed` when only the session could not be switched.
+- Background work (`refresh`, `announce`, the watcher) reports its own failures to the server's standard error and ends in a rejection handler. If the watcher loop itself throws, it logs and sets `watchStopped`, the same exit as repeated stream failures.
 - In the TUI every RPC call is awaited inside a `try`, and the command's handler ends in a rejection handler.
 
 ## OpenCode 1 plugin API

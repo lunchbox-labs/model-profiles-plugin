@@ -919,6 +919,119 @@ test("a pick is saved for the worktree and applied at once", async (t) => {
   assert.deepEqual((await view()).report, followed.view.report);
 });
 
+test("a pick moves the session it was made in when that session runs on the previous selection's model", async (t) => {
+  const { fake, select } = await start(t);
+  const opus = { providerID: "anthropic", id: "claude-opus" };
+  fake.sessions.set("ses_build", { agent: "build", model: opus });
+  // OpenCode stores "no variant" either way.
+  fake.sessions.set("ses_default", {
+    agent: "build",
+    model: { ...opus, variant: "default" },
+  });
+  fake.sessions.set("ses_plan", {
+    agent: "plan",
+    model: { providerID: "openai", id: "gpt-6", variant: "high" },
+  });
+  fake.sessions.set("ses_bare", { agent: "build" });
+
+  const moved = await select({ profile: null, sessionID: "ses_build" });
+  assert.deepEqual(moved.session, { switched: "openai/gpt-6-luna" });
+  assert.deepEqual(fake.sessions.get("ses_build")?.model, {
+    providerID: "openai",
+    id: "gpt-6-luna",
+  });
+  assert.equal(fake.switches.length, 1);
+
+  // The same pick again changes nothing, and neither does a ref both selections resolve alike.
+  const again = await select({ profile: null, sessionID: "ses_build" });
+  assert.deepEqual(again.session, { same: "openai/gpt-6-luna" });
+  const plan = await select({ profile: "work", sessionID: "ses_plan" });
+  assert.deepEqual(plan.session, { same: "openai/gpt-6#high" });
+  assert.equal(fake.switches.length, 1);
+
+  // "work" is applied again by now, so the session stored with the default variant is on its model.
+  const variant = await select({ profile: null, sessionID: "ses_default" });
+  assert.deepEqual(variant.session, { switched: "openai/gpt-6-luna" });
+  assert.equal(fake.switches.length, 2);
+
+  // A session without a model of its own runs on its agent's, so it follows without a switch.
+  const bare = await select({ profile: "work", sessionID: "ses_bare" });
+  assert.deepEqual(bare.session, { switched: "anthropic/claude-opus" });
+  assert.equal(fake.sessions.get("ses_bare")?.model, undefined);
+  assert.equal(fake.switches.length, 2);
+
+  // Without a session, the answer says nothing about one.
+  const none = await select({ profile: null });
+  assert.equal(none.session, undefined);
+  assert.equal(Object.hasOwn(none, "session"), false);
+});
+
+test("a pick leaves a session on a model someone chose, and one whose agent the pick gives no model", async (t) => {
+  const { fake, select } = await start(t);
+  const chosen = { providerID: "openai", id: "gpt-6", variant: "low" };
+  fake.sessions.set("ses_chosen", { agent: "build", model: chosen });
+  fake.sessions.set("ses_build", {
+    agent: "build",
+    model: { providerID: "anthropic", id: "claude-opus" },
+  });
+  fake.sessions.set("ses_general", {
+    agent: "general",
+    model: { providerID: "openai", id: "gpt-6-luna" },
+  });
+  fake.sessions.set("ses_unknown", {});
+
+  const kept = await select({ profile: null, sessionID: "ses_chosen" });
+  assert.deepEqual(kept.session, { kept: "openai/gpt-6#low", chosen: true });
+  assert.deepEqual(fake.sessions.get("ses_chosen")?.model, chosen);
+
+  // An agent without a ref, and a session OpenCode stored no agent for, are not this plugin's to move.
+  const general = await select({ profile: "work", sessionID: "ses_general" });
+  assert.equal(general.session, undefined);
+  const unknown = await select({ profile: null, sessionID: "ses_unknown" });
+  assert.equal(unknown.session, undefined);
+
+  // "home" asks for a model OpenCode does not offer, so build gets none and the session stays where it was.
+  await select({ profile: "work" });
+  const unavailable = await select({ profile: "home", sessionID: "ses_build" });
+  assert.deepEqual(unavailable.session, {
+    kept: "anthropic/claude-opus",
+    chosen: false,
+  });
+  // Coming back from it, nothing says the session's model was the previous selection's.
+  const back = await select({ profile: null, sessionID: "ses_build" });
+  assert.deepEqual(back.session, {
+    kept: "anthropic/claude-opus",
+    chosen: false,
+  });
+  assert.deepEqual(fake.switches, []);
+});
+
+test("a session that cannot be read or switched is answered with the reason, and the pick still applies", async (t) => {
+  const { fake, select } = await start(t);
+  const missing = await select({ profile: null, sessionID: "ses_gone" });
+  assert.deepEqual(missing.session, { failed: "Session not found: ses_gone" });
+  assert.equal(missing.view.report.profile, null);
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+
+  fake.sessions.set("ses_build", {
+    agent: "build",
+    model: { providerID: "openai", id: "gpt-6-luna" },
+  });
+  fake.switchFailure = "session is locked";
+  const refused = await select({ profile: "work", sessionID: "ses_build" });
+  assert.deepEqual(refused.session, { failed: "session is locked" });
+  assert.equal(refused.error, undefined);
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+
+  // A pick that is not applied yet moves nothing.
+  fake.switchFailure = undefined;
+  fake.reloadFailure = "agents are busy";
+  const pending = await select({ profile: null, sessionID: "ses_build" });
+  assert.equal(pending.notApplied, "agents are busy");
+  assert.equal(pending.session, undefined);
+  assert.deepEqual(fake.switches, []);
+});
+
 test("a pick saved before the server started is used", async (t) => {
   const project = await temporaryProject(t, models);
   t.mock.method(console, "warn", () => undefined);

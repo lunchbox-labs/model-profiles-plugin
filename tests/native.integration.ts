@@ -42,6 +42,18 @@ interface NativeAgent {
   request?: { body?: Record<string, unknown> };
 }
 
+interface NativeSession {
+  id: string;
+  agent?: string;
+  model?: { providerID: string; id: string; variant?: string };
+}
+
+interface NativeSelected {
+  view: NativeView;
+  error?: string;
+  session?: unknown;
+}
+
 interface NativeView {
   report: {
     configFile: string;
@@ -52,7 +64,7 @@ interface NativeView {
 }
 
 test(
-  "OpenCode: the packed plugin applies refs to the config's agents, follows a pick and reads an edited models.jsonc",
+  "OpenCode: the packed plugin applies refs to the config's agents, follows a pick, moves the session it was made in and reads an edited models.jsonc",
   { timeout: 600_000 },
   async (t) => {
     const root = await realpath(
@@ -348,7 +360,9 @@ test(
           entry,
         ]),
       );
-    const modelOf = (entry: NativeAgent | undefined): string | undefined =>
+    const modelOf = (
+      entry: NativeAgent | NativeSession | undefined,
+    ): string | undefined =>
       entry?.model === undefined
         ? undefined
         : `${entry.model.providerID}/${entry.model.id}`;
@@ -451,13 +465,66 @@ test(
     }
 
     // A pick is saved and applied by rebuilding OpenCode's agents.
-    const picked = await rpc<{ view: NativeView; error?: string }>("select", {
-      profile: "alt",
-    });
+    const picked = await rpc<NativeSelected>("select", { profile: "alt" });
     assert.equal(picked.error, undefined);
     assert.equal(picked.view.report.profile, "alt");
     assert.equal(modelOf((await agents()).get("review")), beta);
     assert.equal(modelOf((await agents()).get("legacy")), beta);
+
+    // A session stores the model it runs on. One that is on the model the previous selection gave its agent
+    // follows a pick; one on any other model was put there by hand and keeps it.
+    const modelRef = (name: string) => {
+      const separator = name.indexOf("/");
+      return {
+        providerID: name.slice(0, separator),
+        id: name.slice(separator + 1),
+      };
+    };
+    const createSession = async (model: string): Promise<NativeSession> =>
+      (
+        (await api("/api/session", {
+          body: {
+            agent: "review",
+            model: modelRef(model),
+            location: { directory: project },
+          },
+        })) as { data: NativeSession }
+      ).data;
+    const sessionModel = async (id: string): Promise<string | undefined> =>
+      modelOf(
+        ((await api(`/api/session/${id}`)) as { data: NativeSession }).data,
+      );
+    const following = await createSession(beta);
+    assert.equal(await sessionModel(following.id), beta);
+    const moved = await rpc<NativeSelected>("select", {
+      profile: null,
+      sessionID: following.id,
+    });
+    assert.equal(moved.error, undefined);
+    assert.deepEqual(moved.session, { switched: alpha });
+    await eventually(
+      () => sessionModel(following.id),
+      (current) => current === alpha,
+      "The session did not follow the pick",
+    );
+    assert.equal(modelOf((await agents()).get("review")), alpha);
+    // With three models to choose from, a session can be on one that neither selection gives its agent.
+    const chosen =
+      new Set([alpha, beta, gamma]).size === 3
+        ? await createSession(gamma)
+        : undefined;
+    const back = await rpc<NativeSelected>("select", {
+      profile: "alt",
+      ...(chosen === undefined ? {} : { sessionID: chosen.id }),
+    });
+    assert.equal(back.view.report.profile, "alt");
+    if (chosen !== undefined) {
+      assert.deepEqual(back.session, { kept: gamma, chosen: true });
+      assert.equal(await sessionModel(chosen.id), gamma);
+    }
+    // The session that followed is not the one the second pick named, so it stays where the first one put it.
+    assert.equal(await sessionModel(following.id), alpha);
+    assert.equal(modelOf((await agents()).get("review")), beta);
 
     // An edited models.jsonc is read the next time the view is asked for.
     await writeFile(first.report.configFile, modelsFile(gamma));

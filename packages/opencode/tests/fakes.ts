@@ -135,6 +135,12 @@ interface Registered {
  * rebuild replays the transforms in the order they were registered, and the transform that adds the config's agents
  * is registered after every plugin's setup (`activate`).
  */
+export interface FakeSessionModel {
+  providerID: string;
+  id: string;
+  variant?: string;
+}
+
 export class FakeServer {
   /** The agents OpenCode has before any config: its built-ins, which exist when the plugin's setup runs. */
   builtIn: string[] = [];
@@ -164,6 +170,14 @@ export class FakeServer {
   reloadFailure: string | undefined;
   listFailure: string | undefined;
   handlers: Record<string, (input: unknown) => Promise<unknown>> = {};
+  /** The sessions OpenCode has stored, by id: the agent and model each was created with or last switched to. */
+  readonly sessions = new Map<
+    string,
+    { agent?: string; model?: FakeSessionModel }
+  >();
+  /** Every model switch a plugin asked for. */
+  readonly switches: { sessionID: string; model: FakeSessionModel }[] = [];
+  switchFailure: string | undefined;
   private readonly transforms: Registered[] = [];
   private readonly config: Registered = {
     run: (editor) => {
@@ -337,6 +351,28 @@ export class FakeServer {
         hook: async (name: string, callback: (event: RequestEvent) => void) => {
           this.hooks.set(name, [...(this.hooks.get(name) ?? []), callback]);
         },
+        get: async (input: { sessionID: string }) => {
+          const session = this.sessions.get(input.sessionID);
+          if (session === undefined) {
+            throw new Error(`Session not found: ${input.sessionID}`);
+          }
+          return structuredClone({ id: input.sessionID, ...session });
+        },
+        // As OpenCode does: a switch to the model the session has, counting no variant as "default", is nothing.
+        switchModel: async (input: {
+          sessionID: string;
+          model: FakeSessionModel;
+        }) => {
+          if (this.switchFailure !== undefined) {
+            throw new Error(this.switchFailure);
+          }
+          const session = this.sessions.get(input.sessionID);
+          if (session === undefined) {
+            throw new Error(`Session not found: ${input.sessionID}`);
+          }
+          this.switches.push(structuredClone(input));
+          session.model = structuredClone(input.model);
+        },
       },
       event: {
         subscribe: (input: {
@@ -462,6 +498,10 @@ export class FakeTui {
   /** The models the TUI has listed for the location; undefined until it has. */
   models: { providerID: string; id: string }[] | undefined;
   location: { directory: string; workspaceID?: string } | undefined;
+  /** What the TUI shows: the home screen until a test opens a session. */
+  route: { type: "home" } | { type: "session"; sessionID: string } = {
+    type: "home",
+  };
   view: (input: unknown) => Promise<unknown> = async () => ({});
   select: (input: unknown) => Promise<unknown> = async () => ({});
   subscribeFailure: string | undefined;
@@ -620,6 +660,7 @@ export class FakeTui {
         },
       },
       ui: {
+        router: { current: () => this.route },
         toast: {
           show: (toast: FakeToast) => {
             this.toasts.push(toast);

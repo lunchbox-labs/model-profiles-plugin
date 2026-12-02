@@ -292,7 +292,7 @@ test("/model-config lists the profiles, refs and problems, and picking a profile
   assert.deepEqual(await toast(2), {
     variant: "success",
     title: "Model Profiles",
-    message: "Using home.",
+    message: "Using home for new sessions and subagents.",
     duration: 5_000,
   });
   assert.deepEqual(tui.calls.at(-1), {
@@ -321,7 +321,7 @@ test("following defaultProfile and defaults only are picks too, and new problems
   assert.deepEqual(await toast(1), {
     variant: "warning",
     title: "Model Profiles",
-    message: `Using work.\n${fallback}\n1 more problem; see /model-config.`,
+    message: `Using work for new sessions and subagents.\n${fallback}\n1 more problem; see /model-config.`,
     duration: 10_000,
   });
   assert.deepEqual(tui.calls.at(-1)?.input, { followDefaultProfile: true });
@@ -334,7 +334,10 @@ test("following defaultProfile and defaults only are picks too, and new problems
   });
   tui.press("model-profiles.config");
   (await dialog(2)).choose("defaults");
-  assert.equal((await toast(2)).message, "Using Defaults only.");
+  assert.equal(
+    (await toast(2)).message,
+    "Using Defaults only for new sessions and subagents.",
+  );
   assert.deepEqual(tui.calls.at(-1)?.input, { profile: null });
 });
 
@@ -836,6 +839,55 @@ test("the list says Problems, and what a saved pick that is not the current one 
   );
 });
 
+test("a pick made in a session names it, and the toast says what the pick did to that session", async (t) => {
+  const { tui, dialog, toast } = await start(t);
+  tui.route = { type: "session", sessionID: "ses_1" };
+  const answers: [unknown, string, string][] = [
+    [
+      { switched: "local/qwen" },
+      "Using home. This session now uses local/qwen.",
+      "success",
+    ],
+    [
+      { same: "local/qwen" },
+      "Using home. This session stays on local/qwen.",
+      "success",
+    ],
+    [
+      { kept: "openai/gpt-6#high", chosen: true },
+      "Using home for new sessions; this session keeps openai/gpt-6#high, which you chose.",
+      "success",
+    ],
+    [
+      { kept: "openai/gpt-6", chosen: false },
+      "Using home for new sessions; this session keeps openai/gpt-6.",
+      "success",
+    ],
+    [
+      { failed: "Session not found: ses_1" },
+      "Using home for new sessions; this session could not be switched (Session not found: ses_1).",
+      "warning",
+    ],
+    // An answer about the session the TUI cannot read is not guessed at.
+    [{ moved: true }, "Using home for new sessions and subagents.", "success"],
+  ];
+  for (const [index, [session, message, variant]] of answers.entries()) {
+    tui.select = async () => ({
+      view: { report: report({ profile: "home", profileSource: "saved" }) },
+      session,
+    });
+    tui.press("model-profiles.config");
+    (await dialog(index + 1)).choose("profile:home");
+    const shown = await toast(index + 1);
+    assert.equal(shown.message, message);
+    assert.equal(shown.variant, variant);
+    assert.deepEqual(tui.calls.at(-1)?.input, {
+      profile: "home",
+      sessionID: "ses_1",
+    });
+  }
+});
+
 test("a pick made in the TUI reaches the server plugin and changes the agents' models", async (t) => {
   const project = await temporaryProject(
     t,
@@ -873,7 +925,10 @@ test("a pick made in the TUI reaches the server plugin and changes the agents' m
 
   tui.press("model-profiles.config");
   (await dialog(1)).choose("profile:work");
-  assert.equal((await toast(1)).message, "Using work.");
+  assert.equal(
+    (await toast(1)).message,
+    "Using work for new sessions and subagents.",
+  );
   assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
 
   // A profile whose model is not offered: the pick is kept and the fallback comes back with the answer.
@@ -883,7 +938,10 @@ test("a pick made in the TUI reaches the server plugin and changes the agents' m
   list.choose("profile:home");
   const warned = await toast(2);
   assert.equal(warned.variant, "warning");
-  assert.match(warned.message, /^Using home\.\nRef "coding" uses local\/qwen/);
+  assert.match(
+    warned.message,
+    /^Using home for new sessions and subagents\.\nRef "coding" uses local\/qwen/,
+  );
   assert.equal(fake.agentModel("build"), undefined);
   // The server's own report of the same fallback is not toasted a second time.
   for (const { name, data } of fake.emitted) {

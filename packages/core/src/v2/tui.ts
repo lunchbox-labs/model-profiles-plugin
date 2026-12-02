@@ -15,6 +15,7 @@ import type { ModelProfilesReport } from "../report.ts";
 import { processProfile } from "../selection.ts";
 import {
   type ModelConfigView,
+  type SessionOutcome,
   modelProfilesRpc,
   readChangedNotices,
   readModelConfigView,
@@ -61,6 +62,26 @@ function sameLocation(
     other === undefined ||
     (other.directory === own.directory && other.workspaceID === own.workspaceID)
   );
+}
+
+/**
+ * What a pick changed, for its toast. A session stores its own model, so the toast says whether the one on screen
+ * follows the pick; without one, the pick shows in the sessions and subagents started from here on.
+ */
+function pickLine(using: string, session: SessionOutcome | undefined): string {
+  if (session === undefined) {
+    return `${using} for new sessions and subagents.`;
+  }
+  if ("switched" in session) {
+    return `${using}. This session now uses ${session.switched}.`;
+  }
+  if ("same" in session) {
+    return `${using}. This session stays on ${session.same}.`;
+  }
+  if ("kept" in session) {
+    return `${using} for new sessions; this session keeps ${session.kept}${session.chosen ? ", which you chose" : ""}.`;
+  }
+  return `${using} for new sessions; this session could not be switched (${session.failed}).`;
 }
 
 function errorText(error: unknown): string {
@@ -224,9 +245,17 @@ function registerModelConfig(
     let error: string | undefined;
     let report: ModelProfilesReport | undefined;
     let notApplied: string | undefined;
+    let session: SessionOutcome | undefined;
     try {
+      const route = context.ui.router.current();
       const result = readSelectResult(
-        await server().select(selectInput(choice), here()),
+        await server().select(
+          selectInput(
+            choice,
+            route.type === "session" ? route.sessionID : undefined,
+          ),
+          here(),
+        ),
       );
       error =
         result === undefined
@@ -234,6 +263,7 @@ function registerModelConfig(
           : result.error;
       report = result?.view.report;
       notApplied = result?.notApplied;
+      session = result?.session;
     } catch (failure) {
       error = errorText(failure);
     }
@@ -259,10 +289,13 @@ function registerModelConfig(
       ]);
       return;
     }
-    toast(fresh.length > 0 ? "warning" : "success", [
-      `Using ${profileLabel(report.profile)}.`,
-      ...fallbackToastLines(fresh),
-    ]);
+    const using = `Using ${profileLabel(report.profile)}`;
+    toast(
+      fresh.length > 0 || (session !== undefined && "failed" in session)
+        ? "warning"
+        : "success",
+      [pickLine(using, session), ...fallbackToastLines(fresh)],
+    );
   };
 
   /**
