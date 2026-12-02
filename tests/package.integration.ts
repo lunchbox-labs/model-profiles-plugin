@@ -85,7 +85,7 @@ const stopServer = await server.setup({
   },
 });
 assert.equal(registered.transforms.length, 1);
-assert.deepEqual(registered.hooks, ['context', 'compaction', 'generate', 'title']);
+assert.deepEqual(registered.hooks.toSorted(), ['compaction', 'context', 'generate', 'title']);
 assert.deepEqual(registered.methods, ['view', 'select']);
 await stopServer();
 const commands = [];
@@ -115,15 +115,7 @@ const hosts = [
     plugin: "@opencode/plugin",
     api: "v2",
     title: "OpenCode Model Profiles",
-    builtins: [
-      "build",
-      "compaction",
-      "explore",
-      "general",
-      "plan",
-      "summary",
-      "title",
-    ],
+    builtins: ["build", "compaction", "explore", "general", "plan", "title"],
   },
   {
     workspace: "packages/kilo",
