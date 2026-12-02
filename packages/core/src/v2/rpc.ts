@@ -20,12 +20,34 @@ export const modelProfilesRpc = {
   },
 } as const satisfies Rpc.PortableDefinition;
 
+/** A `builtins` entry that is not used because the built-in agent sets a model of its own. */
+export interface YieldedBuiltin {
+  agent: string;
+  ref: string;
+  /** The agent's own model, which it keeps. */
+  model: string;
+}
+
 /** What `/model-config` shows: what the server applied, and the choices models.jsonc and the state file hold now. */
 export interface ModelConfigView {
   report: ModelProfilesReport;
   /** The worktree's saved choice; absent when none is saved. `profile: null` is "defaults only". */
   saved?: { profile: string | null };
   defaultProfile?: string;
+  yielded?: YieldedBuiltin[];
+}
+
+function readYielded(value: unknown): YieldedBuiltin[] {
+  return Array.isArray(value)
+    ? (value as unknown[]).flatMap((entry) =>
+        isRecord(entry) &&
+        typeof entry.agent === "string" &&
+        typeof entry.ref === "string" &&
+        typeof entry.model === "string"
+          ? [{ agent: entry.agent, ref: entry.ref, model: entry.model }]
+          : [],
+      )
+    : [];
 }
 
 export function readModelConfigView(
@@ -39,12 +61,14 @@ export function readModelConfigView(
     (value.saved.profile === null || typeof value.saved.profile === "string")
       ? { profile: value.saved.profile }
       : undefined;
+  const yielded = readYielded(value.yielded);
   return {
     report: value.report,
     ...(saved === undefined ? {} : { saved }),
     ...(typeof value.defaultProfile === "string"
       ? { defaultProfile: value.defaultProfile }
       : {}),
+    ...(yielded.length === 0 ? {} : { yielded }),
   };
 }
 

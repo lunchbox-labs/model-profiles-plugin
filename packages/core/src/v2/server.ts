@@ -6,7 +6,11 @@ import {
   resolveLoadedProfiles,
 } from "../apply.ts";
 import type { Host } from "../host.ts";
-import { isRecord, ownValue } from "../models-file.ts";
+import {
+  type ModelChoice as RefChoice,
+  isRecord,
+  ownValue,
+} from "../models-file.ts";
 import type { ModelProfilesReport } from "../report.ts";
 import { mergeOptions } from "../resolution.ts";
 import { clearSelection, saveSelection, worktreeRoot } from "../selection.ts";
@@ -14,6 +18,7 @@ import {
   type ModelConfigView,
   type SelectResult,
   type SessionOutcome,
+  type YieldedBuiltin,
   modelProfilesRpc,
   readSelectInput,
   readSelectSession,
@@ -36,6 +41,13 @@ export const watchAttemptLimit = 3;
 export const placementAttempts = 3;
 export const placementWindow = 10_000;
 
+/**
+ * How many models the plugin remembers having applied to one agent, and for how many agents. A session on one of
+ * them was put there by a profile, not by hand, even after models.jsonc stopped naming the model.
+ */
+export const rememberedModels = 8;
+export const rememberedAgents = 256;
+
 /** What the plugin takes from the process it runs in; tests supply their own. */
 export interface ServerRuntime {
   /** How long to wait before subscribing to the host's events again after the stream fails or ends. */
@@ -45,6 +57,13 @@ export interface ServerRuntime {
    * The host's events announce the end of activation, but a subscription that opens late misses them.
    */
   startupCheckDelay?: number;
+  /**
+   * How long after setup the host's activation is taken to have ended when nothing said so, in milliseconds; 3000 by
+   * default. Until it has ended, the host's own plugins may not have registered their providers and agents.
+   */
+  activationGrace?: number;
+  /** How long a prompt waits for the first check after activation, in milliseconds; 2000 by default. */
+  promptWait?: number;
   /** The clock the limit on moves is counted with. */
   now?: () => number;
   /** The server's environment: the profile variable and the directories models.jsonc and the saved picks live in. */
@@ -86,24 +105,34 @@ interface Applied {
   settings: ReadonlyMap<string, RefSettings>;
   /** The model each agent got from its ref. */
   models: ReadonlyMap<string, ModelChoice>;
+  /** The ref each agent resolves through, whether or not its model was applied. */
+  refs: ReadonlyMap<string, string>;
+  /** The `builtins` entries that were not used because the built-in sets a model of its own. */
+  yielded: YieldedBuiltin[];
   placed: Placed;
+}
+
+/** `default` is the host's name for no variant. */
+function variantKey(variant: string | undefined): string | null {
+  return variant === undefined || variant === "default" ? null : variant;
+}
+
+function choiceKey(model: ModelChoice): string {
+  return JSON.stringify([
+    model.providerID,
+    model.id,
+    variantKey(model.variant),
+  ]);
 }
 
 /** Whether two models are the same choice. The host stores "no variant" either way, so `default` equals none. */
 function sameChoice(left: ModelChoice, right: ModelChoice): boolean {
-  const variant = (model: ModelChoice) =>
-    model.variant === undefined || model.variant === "default"
-      ? null
-      : model.variant;
-  return (
-    left.providerID === right.providerID &&
-    left.id === right.id &&
-    variant(left) === variant(right)
-  );
+  return choiceKey(left) === choiceKey(right);
 }
 
 function choiceLabel(model: ModelChoice): string {
-  return `${model.providerID}/${model.id}${model.variant === undefined || model.variant === "default" ? "" : `#${model.variant}`}`;
+  const variant = variantKey(model.variant);
+  return `${model.providerID}/${model.id}${variant === null ? "" : `#${variant}`}`;
 }
 
 function modelKey(model: ModelChoice): string {
@@ -289,8 +318,13 @@ export function applyRefs(
   available: AvailableModels | undefined,
 ): Applied {
   const records: Record<string, unknown> = {};
+  /** The model of each agent that sets one itself and declares no ref. */
+  const ownModels = new Map<string, string>();
   for (const agent of editor.list()) {
     const modelRef = takeModelRef(editor, agent);
+    if (agent.model !== undefined && modelRef === undefined) {
+      ownModels.set(agent.id, choiceLabel(agent.model));
+    }
     records[agent.id] = {
       ...(agent.model === undefined
         ? {}
@@ -332,11 +366,13 @@ export function applyRefs(
   const settings = new Map<string, RefSettings>();
   const placedModels = new Map<string, string>();
   const models = new Map<string, ModelChoice>();
+  const refs = new Map<string, string>();
   const withoutVariant = new Map<
     string,
     { ref: string; variant: string; model: string; agents: string[] }
   >();
   for (const assignment of resolved.assignments) {
+    refs.set(assignment.agent, assignment.ref);
     if (!assignment.applied) {
       continue;
     }
@@ -407,6 +443,11 @@ export function applyRefs(
     },
     settings,
     models,
+    refs,
+    yielded: Object.entries(builtins).flatMap(([agent, ref]) => {
+      const model = ownModels.get(agent);
+      return model === undefined ? [] : [{ agent, ref, model }];
+    }),
     placed: {
       seen: new Set(Object.keys(records)),
       models: placedModels,
@@ -434,6 +475,8 @@ function nothingApplied(
     },
     settings: new Map(),
     models: new Map(),
+    refs: new Map(),
+    yielded: [],
     placed: { seen: new Set(), models: new Map(), builtins: [], failed: true },
   };
 }
@@ -529,8 +572,46 @@ export function createServerPlugin(
     /** Set once the event stream has failed too often to keep subscribing; `view` clears it. */
     let watchStopped = false;
     let disposed = false;
-    /** False until the first check has run: what the transform saw before it says little about the config's agents. */
+    /**
+     * False until a check has run after the host's activation ended: what the transform and the model list showed
+     * before says little about the config's agents and providers, so no problem is announced from it.
+     */
     let checked = false;
+    /**
+     * Set once the host is known to have finished activating its plugins: it said so, it admitted a prompt, or the
+     * grace period ran out. Its own plugins register their providers and agents after this plugin's setup.
+     */
+    let settled = false;
+    const waiting = { settled: () => undefined, checked: () => undefined };
+    const whenSettled = new Promise<void>((resolve) => {
+      waiting.settled = () => {
+        resolve();
+      };
+    });
+    const whenChecked = new Promise<void>((resolve) => {
+      waiting.checked = () => {
+        resolve();
+      };
+    });
+    /** The models each agent got from a ref since setup, as `choiceKey` writes them, oldest first. */
+    const history = new Map<string, string[]>();
+    const remember = (models: ReadonlyMap<string, ModelChoice>): void => {
+      for (const [agent, model] of models) {
+        const key = choiceKey(model);
+        const known = (history.get(agent) ?? []).filter(
+          (entry) => entry !== key,
+        );
+        // Deleting first keeps the agents in the order they were last given a model.
+        history.delete(agent);
+        history.set(agent, [...known, key].slice(-rememberedModels));
+      }
+      for (const agent of [...history.keys()].slice(
+        0,
+        Math.max(0, history.size - rememberedAgents),
+      )) {
+        history.delete(agent);
+      }
+    };
     /** The transform registration whose passes count; one that was moved does nothing until the host has removed it. */
     let active = 0;
     let registered = 0;
@@ -617,6 +698,7 @@ export function createServerPlugin(
         }
         try {
           applied = applyRefs(host, editor, inputs, available);
+          remember(applied.models);
         } catch (error) {
           applied = nothingApplied(inputs, [
             `Model refs were not applied (${errorText(error)}); agents keep ${host.name}'s models.`,
@@ -636,7 +718,8 @@ export function createServerPlugin(
 
     /**
      * Registers the transform again, which puts it behind every transform registered so far, and only then removes
-     * the earlier registration, so there is always one that applies the refs. Answers whether it moved.
+     * the earlier registration. A build the host makes while the new one is being registered runs neither, which is
+     * why a refused registration ends in a reload. Answers whether it moved.
      */
     const moveLast = async (): Promise<boolean> => {
       const previous = { id: active, registration };
@@ -702,9 +785,12 @@ export function createServerPlugin(
       }
     };
 
-    const refreshOnce = async (): Promise<void> => {
+    const refreshOnce = async (trusted: boolean): Promise<void> => {
       const nextInputs = await loadInputs();
-      const nextAvailable = await listAvailable(available);
+      // A list read before activation has ended can miss the providers the host's config defines.
+      const nextAvailable = trusted
+        ? await listAvailable(available)
+        : available;
       const signature = inputsSignature(nextInputs, nextAvailable);
       if (disposed || signature === appliedSignature) {
         return;
@@ -735,8 +821,9 @@ export function createServerPlugin(
         try {
           while (refreshRequested && !disposed) {
             refreshRequested = false;
+            const trusted = settled;
             try {
-              await refreshOnce();
+              await refreshOnce(trusted);
               refreshProblem = undefined;
             } catch (error) {
               refreshProblem = errorText(error);
@@ -745,7 +832,10 @@ export function createServerPlugin(
               );
             }
             await verifyPlacement();
-            checked = true;
+            if (trusted) {
+              checked = true;
+              waiting.checked();
+            }
             await announce();
           }
         } finally {
@@ -758,6 +848,15 @@ export function createServerPlugin(
     const refreshInBackground = (): void => {
       refresh().catch(() => undefined);
     };
+    /** The host's activation has ended: from here on its model list counts, and the first check that does runs. */
+    const settle = (): void => {
+      if (settled || disposed) {
+        return;
+      }
+      settled = true;
+      waiting.settled();
+      refreshInBackground();
+    };
 
     const view = (): ModelConfigView => ({
       report: { ...applied.report, notices: currentNotices() },
@@ -767,12 +866,47 @@ export function createServerPlugin(
       ...(inputs.loaded.document.defaultProfile === undefined
         ? {}
         : { defaultProfile: inputs.loaded.document.defaultProfile }),
+      ...(applied.yielded.length === 0 ? {} : { yielded: applied.yielded }),
     });
 
     /**
-     * Moves the session a pick was made in onto the model the new selection gives its agent, when the session still
-     * runs on the model the previous selection gave it. A session on any other model was put there by hand and
-     * keeps it. Answers what happened, or nothing when the session's agent has no ref to follow.
+     * Whether a profile put a session on its model: this server applied that model to the agent since it started,
+     * or the agent's ref resolves to it in some profile or in the defaults of models.jsonc as it is now. The second
+     * covers what was applied before the server started. A ref's variant the model does not offer is left off when
+     * the ref is applied, so the model without a variant counts for it too.
+     */
+    const profileGiven = (agent: string, stored: ModelChoice): boolean => {
+      if (history.get(agent)?.includes(choiceKey(stored)) === true) {
+        return true;
+      }
+      const ref = applied.refs.get(agent);
+      if (ref === undefined) {
+        return false;
+      }
+      const { defaults, profiles } = inputs.loaded.document;
+      const given = (choice: RefChoice | undefined): boolean => {
+        if (choice?.model !== `${stored.providerID}/${stored.id}`) {
+          return false;
+        }
+        const asked = variantKey(choice.variant);
+        const has = variantKey(stored.variant);
+        return (
+          has === asked ||
+          (has === null &&
+            asked !== null &&
+            available?.get(choice.model)?.has(asked) === false)
+        );
+      };
+      return (
+        given(ownValue(defaults, ref)) ||
+        Object.values(profiles).some((refs) => given(ownValue(refs, ref)))
+      );
+    };
+
+    /**
+     * Moves the session a pick was made in onto the model the selection gives its agent, when a profile put the
+     * session on the model it has. A session on any other model was put there by hand and keeps it. Answers what
+     * happened, or nothing when the session's agent has no ref to follow.
      */
     const followPick = async (
       sessionID: string,
@@ -780,29 +914,30 @@ export function createServerPlugin(
     ): Promise<SessionOutcome | undefined> => {
       try {
         const session = await context.session.get({ sessionID });
-        const stored = session.model;
-        const previous =
-          session.agent === undefined ? undefined : before.get(session.agent);
-        const next =
-          session.agent === undefined
-            ? undefined
-            : applied.models.get(session.agent);
-        if (next === undefined) {
-          return stored === undefined || previous === undefined
-            ? undefined
-            : { kept: choiceLabel(stored), chosen: false };
+        const { agent, model: stored } = session;
+        if (
+          agent === undefined ||
+          !(applied.refs.has(agent) || history.has(agent))
+        ) {
+          return undefined;
         }
+        const next = applied.models.get(agent);
         if (stored === undefined) {
           // A session without a model of its own runs on its agent's.
+          if (next === undefined) {
+            return undefined;
+          }
+          const previous = before.get(agent);
           return previous !== undefined && sameChoice(previous, next)
             ? { same: choiceLabel(next) }
             : { switched: choiceLabel(next) };
         }
-        if (sameChoice(stored, next)) {
+        if (next !== undefined && sameChoice(stored, next)) {
           return { same: choiceLabel(next) };
         }
-        if (previous === undefined || !sameChoice(stored, previous)) {
-          return { kept: choiceLabel(stored), chosen: previous !== undefined };
+        const given = profileGiven(agent, stored);
+        if (next === undefined || !given) {
+          return { kept: choiceLabel(stored), chosen: !given };
         }
         await context.session.switchModel({
           sessionID,
@@ -854,8 +989,10 @@ export function createServerPlugin(
             failures = 0;
             if (sameLocation(context.location, event.location)) {
               if (event.type === "plugin.updated") {
-                // A changed plugin set registers the host's transforms again, behind this one.
+                // A changed plugin set registers the host's transforms again, behind this one. The host publishes
+                // this when the activation that changed the set has ended.
                 moves = [];
+                settle();
               }
               refreshInBackground();
             }
@@ -892,6 +1029,8 @@ export function createServerPlugin(
     // answer instead of "RPC is unavailable".
     const rpc = await context.rpc.register(modelProfilesRpc, {
       view: async () => {
+        // An answer from before the host's own plugins registered would report what they have yet to provide.
+        await whenSettled;
         if (watchStopped && !disposed) {
           startWatching();
         }
@@ -903,6 +1042,7 @@ export function createServerPlugin(
         if (choice === undefined) {
           return { view: view(), error: "The pick names no profile." };
         }
+        await whenSettled;
         const before = applied.models;
         try {
           await (choice.kind === "save"
@@ -927,6 +1067,23 @@ export function createServerPlugin(
       },
     });
     report.toTui = (notices) => rpc.events.emit("changed", { notices });
+    // The host admits a prompt only once activation has ended, which is when its config has registered behind this
+    // plugin. The first prompt after a start waits for the check that follows, so it runs on its agent's ref.
+    await context.session.hook("prompt", async () => {
+      if (checked || disposed) {
+        return;
+      }
+      settle();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, runtime.promptWait ?? 2_000);
+        whenChecked
+          .then(() => {
+            clearTimeout(timer);
+            resolve();
+          })
+          .catch(() => undefined);
+      });
+    });
     for (const kind of ["context", "generate"] as const) {
       await context.session.hook(kind, (event) => {
         try {
@@ -970,11 +1127,17 @@ export function createServerPlugin(
       refreshInBackground,
       runtime.startupCheckDelay ?? 500,
     );
+    // Without word from the host, its activation is taken to have ended after a while.
+    const grace = setTimeout(settle, runtime.activationGrace ?? 3_000);
 
     return () => {
       disposed = true;
       clearTimeout(startupCheck);
+      clearTimeout(grace);
       watch.abort();
+      // Nothing waits for a plugin that is gone.
+      waiting.settled();
+      waiting.checked();
     };
   };
   return { id: "model-profiles", setup };

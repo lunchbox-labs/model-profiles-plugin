@@ -14,7 +14,11 @@ The plugin checks refs against the models OpenCode lists, and checks again when 
 
 If the plugin cannot follow OpenCode's changes any longer (its event subscription failed three times in a row), it says so as a problem of its own. Refs then stay as they were until `/model-config` is opened, which checks them and starts following changes again.
 
-OpenCode 2 chooses each session's model itself, so the plugin does not move a prompt from one model to another. A session that was started on a ref's model keeps that model when `models.jsonc` changes the ref or its provider disconnects, and OpenCode reports the model as unavailable if it is. Only a pick in `/model-config` moves a session, and only the one it is made in (see [Profiles](Profiles#pick-a-profile)).
+The plugin applies refs after OpenCode has set up the config's agents. When something still changes the agents after it, usually another plugin that also sets agent models, or when OpenCode refuses to let it move behind that, it reports which agents may not get their refs; opening `/model-config` checks again.
+
+Right after OpenCode starts a project, the first prompt waits up to two seconds for the plugin's first check, so it runs on its agent's ref.
+
+OpenCode 2 chooses each session's model itself, so the plugin does not move a prompt from one model to another. A session that was started on a ref's model keeps that model when `models.jsonc` changes the ref or its provider disconnects, and OpenCode reports the model as unavailable if it is. Only a pick in `/model-config` moves a session, and only the one it is made in; picking the current profile again in a session moves it to the edited ref's model (see [Profiles](Profiles#pick-a-profile)).
 
 ## Toasts and logs
 

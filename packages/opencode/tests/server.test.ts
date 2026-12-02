@@ -13,6 +13,8 @@ import {
   placementAttempts,
   placementWindow,
   readAvailableModels,
+  rememberedAgents,
+  rememberedModels,
   watchAttemptLimit,
 } from "@lunchbox-labs/model-profiles-core/v2";
 import { host } from "../src/host.ts";
@@ -80,7 +82,12 @@ async function start(
     settle?: boolean;
     /** False when OpenCode's events about the end of activation never reach the plugin. */
     announced?: boolean;
+    /** False to stop where the plugin's setup returned, while OpenCode still activates its own plugins. */
+    activate?: boolean;
     startupCheckDelay?: number;
+    /** How long the plugin waits for word that activation ended; a minute unless OpenCode never says so. */
+    activationGrace?: number;
+    promptWait?: number;
     now?: () => number;
   } = {},
 ): Promise<Started> {
@@ -107,12 +114,17 @@ async function start(
   const cleanup = await createServerPlugin(host, {
     watchRetryDelay: 1,
     startupCheckDelay: given.startupCheckDelay ?? 60_000,
+    activationGrace:
+      given.activationGrace ?? (given.announced === false ? 1 : 60_000),
+    ...(given.promptWait === undefined ? {} : { promptWait: given.promptWait }),
     environment,
     ...(given.now === undefined ? {} : { now: given.now }),
   }).setup(fake.context());
   const afterSetup = { modelLists: fake.modelLists };
-  fake.activate({ silent: given.announced === false });
-  if (given.settle !== false) {
+  if (given.activate !== false) {
+    fake.activate({ silent: given.announced === false });
+  }
+  if (given.settle !== false && given.activate !== false) {
     // The check OpenCode's events ask for once activation has ended; counts start after it.
     await fake.handlers.view({});
     fake.reloads = 0;
@@ -434,10 +446,14 @@ test("a ref wins over the agent's own model, and an agent's own model wins over 
   assert.equal(fake.agentModel("review"), "openai/gpt-6#high");
   assert.equal(fake.agentModel("title"), "openai/gpt-6-luna");
   assert.equal(fake.agentModel("explore"), "anthropic/claude-haiku");
-  const { report } = await view();
+  const { report, yielded } = await view();
   assert.deepEqual(report.notices, []);
   assert.deepEqual(report.refs.find((ref) => ref.ref === "support")?.agents, [
     "explore",
+  ]);
+  // The builtins entry the title agent does not use is information for /model-config, not a problem.
+  assert.deepEqual(yielded, [
+    { agent: "title", ref: "support", model: "openai/gpt-6-luna" },
   ]);
 });
 
@@ -585,22 +601,84 @@ test("when OpenCode cannot list its agents the placement check is skipped and lo
   assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
 });
 
-test("a provider OpenCode's config defines is not reported missing before the first check", async (t) => {
+test("a model list read before activation ended is not used, so a provider OpenCode's config defines is not reported missing", async (t) => {
   const { fake, view, warnings } = await start(t, {
-    settle: false,
-    announced: false,
+    activate: false,
+    startupCheckDelay: 1,
     environment: { OPENCODE_MODEL_PROFILE: "home" },
     // What OpenCode lists before its config's providers register.
     offered,
+    prepare: (prepared) => {
+      prepared.modelsOnceActive = [...offered, model("local/qwen")];
+    },
   });
-  fake.current();
+  // The TUI asks while OpenCode is still activating, and the startup timer runs out too.
+  const early = view();
   await pause();
+  assert.equal(fake.modelLists, 0);
   assert.deepEqual(fake.emitted, []);
   assert.deepEqual(warnings(), []);
-  fake.models = [...offered, model("local/qwen")];
-  assert.deepEqual((await view()).report.notices, []);
+
+  // The answer waits for the end of activation, and is made from the list as it is then.
+  fake.activate();
+  assert.deepEqual((await early).report.notices, []);
   assert.equal(fake.agentModel("build"), "local/qwen");
   assert.deepEqual(fake.emitted, []);
+  assert.deepEqual(warnings(), []);
+  assert.notEqual(fake.modelLists, 0);
+});
+
+test("without word from OpenCode, activation is taken to have ended after a while", async (t) => {
+  const { fake, view } = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 5,
+  });
+  const answered = await view();
+  assert.equal(answered.report.profile, "work");
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+  assert.ok(fake.modelLists > 0);
+});
+
+test("the first prompt after a start waits for the check that follows activation", async (t) => {
+  const { fake, stop } = await start(t, { settle: false, announced: false });
+  // Nothing has asked for a check: OpenCode's config still runs behind the plugin's transform.
+  assert.equal(fake.agentModel("build"), undefined);
+  await fake.prompt();
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+  assert.equal(moved(fake), 1);
+  assert.ok(fake.modelLists > 0);
+
+  // Later prompts have nothing to wait for.
+  const { builds, reloads } = fake;
+  await fake.prompt();
+  assert.equal(fake.builds, builds);
+  assert.equal(fake.reloads, reloads);
+  await stop();
+  await fake.prompt();
+});
+
+test("a prompt does not wait longer than its limit for the first check", async (t) => {
+  const { fake } = await start(t, {
+    settle: false,
+    announced: false,
+    promptWait: 5,
+  });
+  let release = (): void => undefined;
+  fake.listGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const before = Date.now();
+  await fake.prompt();
+  assert.ok(Date.now() - before < 2_000);
+  // The check is still running, so the next prompt waits for it too, and no longer than the first.
+  await fake.prompt();
+  release();
+  fake.listGate = undefined;
+  await eventually(
+    () => fake.agentModel("build") === "anthropic/claude-opus",
+    "the check did not finish once OpenCode answered",
+  );
 });
 
 test("a request on the ref's model gets the ref's settings; one on another model keeps OpenCode's", async (t) => {
@@ -919,7 +997,7 @@ test("a pick is saved for the worktree and applied at once", async (t) => {
   assert.deepEqual((await view()).report, followed.view.report);
 });
 
-test("a pick moves the session it was made in when that session runs on the previous selection's model", async (t) => {
+test("a pick moves the session it was made in when a profile put that session on its model", async (t) => {
   const { fake, select } = await start(t);
   const opus = { providerID: "anthropic", id: "claude-opus" };
   fake.sessions.set("ses_build", { agent: "build", model: opus });
@@ -966,10 +1044,76 @@ test("a pick moves the session it was made in when that session runs on the prev
   assert.equal(Object.hasOwn(none, "session"), false);
 });
 
+test("a pick made in a second session moves it too, though the profile is already the current one", async (t) => {
+  const { fake, select } = await start(t);
+  const opus = { providerID: "anthropic", id: "claude-opus" };
+  const luna = { providerID: "openai", id: "gpt-6-luna" };
+  fake.sessions.set("ses_a", { agent: "build", model: opus });
+  fake.sessions.set("ses_b", { agent: "build", model: opus });
+
+  const first = await select({ profile: null, sessionID: "ses_a" });
+  assert.deepEqual(first.session, { switched: "openai/gpt-6-luna" });
+  assert.deepEqual(fake.sessions.get("ses_b")?.model, opus);
+
+  const second = await select({ profile: null, sessionID: "ses_b" });
+  assert.deepEqual(second.session, { switched: "openai/gpt-6-luna" });
+  assert.deepEqual(fake.sessions.get("ses_b")?.model, luna);
+  assert.equal(fake.switches.length, 2);
+});
+
+test("a session follows a pick after models.jsonc changed the model its profile gave it", async (t) => {
+  const { fake, configFile, select, view } = await start(t);
+  fake.sessions.set("ses_build", {
+    agent: "build",
+    model: { providerID: "anthropic", id: "claude-opus" },
+  });
+  // No profile names the session's model any more, but this server applied it to the agent.
+  await writeFile(
+    configFile,
+    models.replace("anthropic/claude-opus", "openai/gpt-6"),
+  );
+  await view();
+  assert.equal(fake.agentModel("build"), "openai/gpt-6");
+
+  const moved = await select({ profile: "work", sessionID: "ses_build" });
+  assert.deepEqual(moved.session, { switched: "openai/gpt-6" });
+  assert.deepEqual(fake.sessions.get("ses_build")?.model, {
+    providerID: "openai",
+    id: "gpt-6",
+  });
+});
+
+test("a session on a model another profile or the defaults give its agent's ref follows a pick", async (t) => {
+  // A server that has only ever applied "work": what earlier servers applied is known from models.jsonc alone.
+  const { fake, select } = await start(t, {
+    models: models.replace(
+      '"home": { "coding": "local/qwen" }',
+      '"home": { "coding": "local/qwen" }, "fast": { "coding": "openai/gpt-6#turbo" }',
+    ),
+  });
+  fake.sessions.set("ses_defaults", {
+    agent: "build",
+    model: { providerID: "openai", id: "gpt-6-luna" },
+  });
+  // "fast" asks for a variant the model does not offer, so it was applied without one.
+  fake.sessions.set("ses_fast", {
+    agent: "build",
+    model: { providerID: "openai", id: "gpt-6" },
+  });
+  for (const sessionID of ["ses_defaults", "ses_fast"]) {
+    const moved = await select({ profile: "work", sessionID });
+    assert.deepEqual(moved.session, { switched: "anthropic/claude-opus" });
+  }
+  assert.equal(fake.switches.length, 2);
+});
+
 test("a pick leaves a session on a model someone chose, and one whose agent the pick gives no model", async (t) => {
   const { fake, select } = await start(t);
   const chosen = { providerID: "openai", id: "gpt-6", variant: "low" };
+  const haiku = { providerID: "anthropic", id: "claude-haiku" };
   fake.sessions.set("ses_chosen", { agent: "build", model: chosen });
+  // Another ref's model is no profile's choice for this agent.
+  fake.sessions.set("ses_other_ref", { agent: "build", model: haiku });
   fake.sessions.set("ses_build", {
     agent: "build",
     model: { providerID: "anthropic", id: "claude-opus" },
@@ -983,6 +1127,11 @@ test("a pick leaves a session on a model someone chose, and one whose agent the 
   const kept = await select({ profile: null, sessionID: "ses_chosen" });
   assert.deepEqual(kept.session, { kept: "openai/gpt-6#low", chosen: true });
   assert.deepEqual(fake.sessions.get("ses_chosen")?.model, chosen);
+  const other = await select({ profile: null, sessionID: "ses_other_ref" });
+  assert.deepEqual(other.session, {
+    kept: "anthropic/claude-haiku",
+    chosen: true,
+  });
 
   // An agent without a ref, and a session OpenCode stored no agent for, are not this plugin's to move.
   const general = await select({ profile: "work", sessionID: "ses_general" });
@@ -990,20 +1139,64 @@ test("a pick leaves a session on a model someone chose, and one whose agent the 
   const unknown = await select({ profile: null, sessionID: "ses_unknown" });
   assert.equal(unknown.session, undefined);
 
-  // "home" asks for a model OpenCode does not offer, so build gets none and the session stays where it was.
+  // "home" asks for a model OpenCode does not offer, so build gets none and the sessions stay where they were:
+  // the one a profile put there, and the one someone chose.
   await select({ profile: "work" });
   const unavailable = await select({ profile: "home", sessionID: "ses_build" });
   assert.deepEqual(unavailable.session, {
     kept: "anthropic/claude-opus",
     chosen: false,
   });
-  // Coming back from it, nothing says the session's model was the previous selection's.
-  const back = await select({ profile: null, sessionID: "ses_build" });
-  assert.deepEqual(back.session, {
-    kept: "anthropic/claude-opus",
-    chosen: false,
-  });
+  const still = await select({ profile: "home", sessionID: "ses_chosen" });
+  assert.deepEqual(still.session, { kept: "openai/gpt-6#low", chosen: true });
   assert.deepEqual(fake.switches, []);
+
+  // Coming back from it, the session is still on a model a profile gave it, so it follows.
+  const back = await select({ profile: null, sessionID: "ses_build" });
+  assert.deepEqual(back.session, { switched: "openai/gpt-6-luna" });
+  assert.equal(fake.switches.length, 1);
+});
+
+test("the models remembered for an agent are bounded, and so are the agents", async (t) => {
+  const crowd = Array.from({ length: rememberedAgents + 2 }, (_, index) =>
+    agent(`a${index}`, { modelRef: "coding" }),
+  );
+  const { fake, configFile, select, view } = await start(t, {
+    models: plain("fixture/m0"),
+    agents: crowd,
+    // OpenCode lists no models, so every ref applies.
+    offered: [],
+  });
+  const last = `a${rememberedAgents + 1}`;
+  for (let index = 1; index <= rememberedModels; index += 1) {
+    await writeFile(configFile, plain(`fixture/m${index}`));
+    await view();
+  }
+  assert.equal(fake.agentModel(last), `fixture/m${rememberedModels}`);
+  await writeFile(configFile, plain("fixture/latest"));
+  // The oldest models have dropped out, so a session on one reads as someone's choice; a newer one is remembered.
+  fake.sessions.set("ses_oldest", {
+    agent: last,
+    model: { providerID: "fixture", id: "m0" },
+  });
+  fake.sessions.set("ses_newer", {
+    agent: last,
+    model: { providerID: "fixture", id: "m2" },
+  });
+  // More agents than are remembered: the first ones' models are forgotten.
+  fake.sessions.set("ses_first_agent", {
+    agent: "a0",
+    model: { providerID: "fixture", id: `m${rememberedModels}` },
+  });
+  const oldest = await select({ profile: null, sessionID: "ses_oldest" });
+  assert.deepEqual(oldest.session, { kept: "fixture/m0", chosen: true });
+  const newer = await select({ profile: null, sessionID: "ses_newer" });
+  assert.deepEqual(newer.session, { switched: "fixture/latest" });
+  const first = await select({ profile: null, sessionID: "ses_first_agent" });
+  assert.deepEqual(first.session, {
+    kept: `fixture/m${rememberedModels}`,
+    chosen: true,
+  });
 });
 
 test("a session that cannot be read or switched is answered with the reason, and the pick still applies", async (t) => {

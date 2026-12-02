@@ -85,7 +85,7 @@ const stopServer = await server.setup({
   },
 });
 assert.equal(registered.transforms.length, 1);
-assert.deepEqual(registered.hooks.toSorted(), ['compaction', 'context', 'generate', 'title']);
+assert.deepEqual(registered.hooks.toSorted(), ['compaction', 'context', 'generate', 'prompt', 'title']);
 assert.deepEqual(registered.methods, ['view', 'select']);
 await stopServer();
 const commands = [];

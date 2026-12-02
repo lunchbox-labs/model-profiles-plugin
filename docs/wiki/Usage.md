@@ -96,7 +96,7 @@ The plugin reads `models.jsonc` from OpenCode's global config directory (`OPENCO
 
 - `defaults` maps ref names to models. A model is `"provider/model"`, `"provider/model#variant"` as OpenCode writes model references, or an object with `model` and the [model settings](#model-settings) to send with it. An object's `variant` key does the same as `#variant` and wins over it.
 - `profiles` maps profile names to refs. A ref the selected profile leaves out comes from `defaults`.
-- `builtins` gives refs to OpenCode's built-in agents: `build`, `plan`, `general`, `explore`, `compaction` and `title`. A `modelRef` the built-in's own definition declares, or a `model` it sets itself, wins over `builtins`; `small_model` in `opencode.jsonc` counts as the `title` agent's own model. Built-ins with neither keep OpenCode's default model choice. An entry for a built-in the project does not have, such as one you disabled, is skipped with a notice.
+- `builtins` gives refs to OpenCode's built-in agents: `build`, `plan`, `general`, `explore`, `compaction` and `title`. A `modelRef` the built-in's own definition declares, or a `model` it sets itself, wins over `builtins`; `small_model` in `opencode.jsonc` counts as the `title` agent's own model. `/model-config` shows a `builtins` entry a built-in does not use on its ref's row. Built-ins with neither keep OpenCode's default model choice. An entry for a built-in the project does not have, such as one you disabled, is skipped with a notice.
 - `defaultProfile` (optional) names the profile used when none is saved for the worktree.
 
 The file is read again when OpenCode's config or models change (`opencode reload`, an edited config file, a provider that connects), when `/model-config` opens and when you pick a profile. An edit to `models.jsonc` alone therefore applies the next time one of those happens; opening `/model-config` is the quickest.
@@ -195,6 +195,7 @@ Kilo CLI has an older plugin API and agent format, so the Kilo package works dif
 - A ref takes the model settings of a Kilo agent entry. `variant`, `temperature` and `top_p` replace the agent's own values, and `options` merge over the agent's own `options`, the ref winning where both set a value; as in Kilo, the variant's own options still win over them. Settings the ref leaves out keep the agent's values.
 - A request the agent sends to another model, such as a fallback or a model picked by hand, gets the agent's own `temperature` and `top_p` back, or the provider's default where the agent sets none. The ref's `options` still go with it, as an agent's options do in Kilo.
 - The keys left out of a ref as agent settings are those of a Kilo agent entry, such as `prompt`, `permission`, `tools`, `steps`, `mode` or `disable`. `system` and `permissions` are not among them on Kilo and are sent as provider options.
+- A `builtins` entry applies to a built-in without a `modelRef` or `model` of its own, as on OpenCode. The Kilo package does not read `small_model`, so `builtins.title` sets the `title` agent's model as it did in 0.3.3. `/model-config` does not show an entry a built-in's own `model` overrides.
 - A `builtins` entry creates the built-in's agent entry when the config has none. A built-in disabled with `disable: true` stays disabled, without a notice; only `scout` is skipped with one, as above.
 - `models.jsonc` is read each time Kilo loads a project. Opening `/model-config` reads only its profile names and `defaultProfile` again, so an edit to a ref applies at the next reload or pick.
 
@@ -202,7 +203,7 @@ Kilo CLI has an older plugin API and agent format, so the Kilo package works dif
 
 Picking a profile saves it and reloads the project so it applies at once. If a session is busy or a terminal is open (a reload would end it), the choice is saved, marked **saved, applies on reload**, and the project reloads once no session is busy and every terminal is closed, unless another reload applies it first. `KILO_MODEL_PROFILE` is read from the environment of the `kilo` process.
 
-In the dialog, the problems are listed under **Fallbacks**, Escape in a ref's details or in a value goes back one step, and a fallback row toasts its full text. Sessions are not switched by a pick: the reload applies it.
+In the dialog, the problems are listed under **Fallbacks**, Escape in a ref's details or in a value goes back one step, as does the **← Back** row (there is no **Back** action on the left arrow), and a fallback row toasts its full text. Sessions are not switched by a pick: the reload applies it.
 
 ### Fallbacks on Kilo
 

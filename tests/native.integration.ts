@@ -10,7 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -223,8 +223,12 @@ test(
     // agent in the older format, where `modelRef` is a key of its own.
     const project = join(root, "project");
     const shared = join(root, "config", "opencode");
+    // The server runs in a directory of its own, where the models are listed, so the project's location starts only
+    // when the test first asks about it, after models.jsonc is written.
+    const probe = join(root, "probe");
     await mkdir(join(project, ".opencode/agents"), { recursive: true });
     await mkdir(shared, { recursive: true });
+    await mkdir(probe, { recursive: true });
     await writeFile(
       join(shared, "opencode.jsonc"),
       JSON.stringify({
@@ -262,7 +266,7 @@ test(
       binary,
       ["serve", "--hostname", "127.0.0.1", "--port", "0"],
       {
-        cwd: project,
+        cwd: probe,
         env,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
@@ -314,9 +318,10 @@ test(
     async function send(
       path: string,
       request: { method?: string; body?: unknown } = {},
+      directory = project,
     ): Promise<{ ok: boolean; text: string }> {
       const response = await fetch(
-        `${base}${path}?${new URLSearchParams({ "location[directory]": project }).toString()}`,
+        `${base}${path}?${new URLSearchParams({ "location[directory]": directory }).toString()}`,
         {
           method:
             request.method ?? (request.body === undefined ? "GET" : "POST"),
@@ -339,8 +344,9 @@ test(
     async function api(
       path: string,
       request: { method?: string; body?: unknown } = {},
+      directory = project,
     ): Promise<unknown> {
-      const { ok, text } = await send(path, request);
+      const { ok, text } = await send(path, request, directory);
       assert.ok(ok, `${path}: ${text}\n${logs}`);
       return text === "" ? undefined : (JSON.parse(text) as unknown);
     }
@@ -366,6 +372,14 @@ test(
       entry?.model === undefined
         ? undefined
         : `${entry.model.providerID}/${entry.model.id}`;
+    /** What OpenCode says about its plugins, for a failure that may be the plugin's not loading. */
+    const pluginState = async (): Promise<string> =>
+      (
+        await send("/api/plugin").catch((error: unknown) => ({
+          ok: false,
+          text: String(error),
+        }))
+      ).text;
     /** The plugin moves its transform behind OpenCode's own once activation has ended, so its effect is awaited. */
     async function eventually<Value>(
       read: () => Promise<Value>,
@@ -373,45 +387,26 @@ test(
       description: string,
     ): Promise<Value> {
       let value = await read();
-      for (let attempt = 0; attempt < 100 && !settled(value); attempt += 1) {
+      for (let attempt = 0; attempt < 150 && !settled(value); attempt += 1) {
         t.signal.throwIfAborted();
         await delay(100);
         value = await read();
       }
-      assert.ok(
-        settled(value),
-        `${description}: ${JSON.stringify(value instanceof Map ? [...value] : value)}\n${logs}`,
-      );
+      if (!settled(value)) {
+        assert.fail(
+          `${description}: ${JSON.stringify(value instanceof Map ? [...value] : value)}\nOpenCode's plugins: ${await pluginState()}\nServer output:\n${logs}`,
+        );
+      }
       return value;
     }
-
-    // OpenCode answers requests while it is still activating a location's plugins, so the plugin's RPC is awaited.
-    // When it never appears, the failure shows what OpenCode says about its plugins and what the server printed.
-    const viewPath = "/api/rpc/model-profiles/view";
-    let answer = await send(viewPath, { body: { input: {} } });
-    for (let attempt = 0; attempt < 300 && !answer.ok; attempt += 1) {
-      t.signal.throwIfAborted();
-      await delay(100);
-      answer = await send(viewPath, { body: { input: {} } });
-    }
-    if (!answer.ok) {
-      const plugins = await send("/api/plugin").catch((error: unknown) => ({
-        ok: false,
-        text: String(error),
-      }));
-      assert.fail(
-        `The plugin's RPC never answered: ${answer.text}\nOpenCode's plugins: ${plugins.text}\nServer output:\n${logs}`,
-      );
-    }
-    // Both parts load from one `plugins` entry; the RPC contract is the server part's.
-    const first = (JSON.parse(answer.text) as { output: NativeView }).output;
-    assert.equal(typeof first.report.configFile, "string");
-    assert.equal(dirname(first.report.configFile), shared);
 
     // A ref is applied only to a model OpenCode offers, and every ref applies while it offers none. So the refs
     // name models this host lists when it lists any, and made-up ones when it does not.
     const listed = (
-      (await api("/api/model")) as Listed<{ providerID: string; id: string }>
+      (await api("/api/model", {}, probe)) as Listed<{
+        providerID: string;
+        id: string;
+      }>
     ).data.map((entry) => `${entry.providerID}/${entry.id}`);
     t.diagnostic(`OpenCode lists ${listed.length} models`);
     assert.ok(
@@ -428,21 +423,29 @@ test(
         profiles: { alt: { coding } },
         builtins: { explore: "support" },
       });
-    await writeFile(first.report.configFile, modelsFile(beta));
+    const modelsPath = join(shared, "models.jsonc");
+    await writeFile(modelsPath, modelsFile(beta));
 
-    // Opening /model-config asks for the view, which reads models.jsonc again.
-    const loaded = await rpc<NativeView>("view");
-    assert.deepEqual(loaded.report.notices, [], logs);
-    assert.equal(loaded.report.profile, null);
+    // Nothing asks the plugin anything before the agents are read: OpenCode's own activation, and the check the
+    // plugin runs after it, put each agent on its ref's model.
     const applied = await eventually(
-      agents,
-      (current) => modelOf(current.get("review")) === alpha,
-      "The agent from opencode.jsonc did not get its ref's model",
+      async () => {
+        const answer = await send("/api/agent");
+        return answer.ok
+          ? new Map(
+              (JSON.parse(answer.text) as Listed<NativeAgent>).data.map(
+                (entry) => [entry.id, entry],
+              ),
+            )
+          : new Map<string, NativeAgent>();
+      },
+      (current) =>
+        modelOf(current.get("review")) === alpha &&
+        modelOf(current.get("legacy")) === beta &&
+        modelOf(current.get("notes")) === gamma &&
+        modelOf(current.get("explore")) === gamma,
+      "The agents did not get their refs' models without /model-config",
     );
-    assert.equal(modelOf(applied.get("legacy")), beta);
-    assert.equal(modelOf(applied.get("notes")), gamma);
-    // A built-in takes its ref from `builtins` in models.jsonc.
-    assert.equal(modelOf(applied.get("explore")), gamma);
     for (const id of ["review", "legacy", "notes", "explore"]) {
       assert.equal(
         Object.hasOwn(applied.get(id)?.request?.body ?? {}, "modelRef"),
@@ -450,6 +453,26 @@ test(
         `${id} still declares modelRef`,
       );
     }
+
+    // Both parts load from one `plugins` entry; the RPC contract is the server part's. OpenCode answers requests
+    // while it is still activating a location's plugins, so the plugin's RPC is awaited. When it never appears, the
+    // failure shows what OpenCode says about its plugins and what the server printed.
+    const viewPath = "/api/rpc/model-profiles/view";
+    let answer = await send(viewPath, { body: { input: {} } });
+    for (let attempt = 0; attempt < 300 && !answer.ok; attempt += 1) {
+      t.signal.throwIfAborted();
+      await delay(100);
+      answer = await send(viewPath, { body: { input: {} } });
+    }
+    if (!answer.ok) {
+      assert.fail(
+        `The plugin's RPC never answered: ${answer.text}\nOpenCode's plugins: ${await pluginState()}\nServer output:\n${logs}`,
+      );
+    }
+    const loaded = (JSON.parse(answer.text) as { output: NativeView }).output;
+    assert.equal(loaded.report.configFile, modelsPath);
+    assert.deepEqual(loaded.report.notices, [], logs);
+    assert.equal(loaded.report.profile, null);
     for (const [ref, users] of [
       ["coding", ["review"]],
       ["reasoning", ["legacy"]],
@@ -471,8 +494,8 @@ test(
     assert.equal(modelOf((await agents()).get("review")), beta);
     assert.equal(modelOf((await agents()).get("legacy")), beta);
 
-    // A session stores the model it runs on. One that is on the model the previous selection gave its agent
-    // follows a pick; one on any other model was put there by hand and keeps it.
+    // A session stores the model it runs on. One a profile put on its model follows a pick made in it; one on any
+    // other model was put there by hand and keeps it.
     const modelRef = (name: string) => {
       const separator = name.indexOf("/");
       return {
@@ -495,6 +518,7 @@ test(
         ((await api(`/api/session/${id}`)) as { data: NativeSession }).data,
       );
     const following = await createSession(beta);
+    const second = await createSession(beta);
     assert.equal(await sessionModel(following.id), beta);
     const moved = await rpc<NativeSelected>("select", {
       profile: null,
@@ -508,6 +532,18 @@ test(
       "The session did not follow the pick",
     );
     assert.equal(modelOf((await agents()).get("review")), alpha);
+    assert.equal(await sessionModel(second.id), beta);
+    // Picking the profile that is already current moves another session the old profile had put on its model.
+    const again = await rpc<NativeSelected>("select", {
+      profile: null,
+      sessionID: second.id,
+    });
+    assert.deepEqual(again.session, { switched: alpha });
+    await eventually(
+      () => sessionModel(second.id),
+      (current) => current === alpha,
+      "The second session did not follow the pick",
+    );
     // With three models to choose from, a session can be on one that neither selection gives its agent.
     const chosen =
       new Set([alpha, beta, gamma]).size === 3
@@ -527,7 +563,7 @@ test(
     assert.equal(modelOf((await agents()).get("review")), beta);
 
     // An edited models.jsonc is read the next time the view is asked for.
-    await writeFile(first.report.configFile, modelsFile(gamma));
+    await writeFile(modelsPath, modelsFile(gamma));
     const edited = await rpc<NativeView>("view");
     assert.deepEqual(edited.report.notices, [], logs);
     assert.equal(modelOf((await agents()).get("review")), gamma);

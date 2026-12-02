@@ -152,6 +152,11 @@ export class FakeServer {
   alwaysLast: Transform | undefined;
   /** What `model.list()` answers; an Error is thrown instead. */
   models: unknown = [];
+  /**
+   * What `model.list()` answers once activation has ended, when that differs: OpenCode's provider plugins register
+   * after every plugin's setup, so a list read before then lacks the providers its config defines.
+   */
+  modelsOnceActive: unknown;
   readonly streams: FakeStream[] = [];
   readonly emitted: { name: string; data: unknown }[] = [];
   reloads = 0;
@@ -169,6 +174,8 @@ export class FakeServer {
   emitFailure: string | undefined;
   reloadFailure: string | undefined;
   listFailure: string | undefined;
+  /** Set to hold every `agent.list()` until it resolves, as a slow OpenCode does. */
+  listGate: Promise<void> | undefined;
   handlers: Record<string, (input: unknown) => Promise<unknown>> = {};
   /** The sessions OpenCode has stored, by id: the agent and model each was created with or last switched to. */
   readonly sessions = new Map<
@@ -210,6 +217,9 @@ export class FakeServer {
    * changed.
    */
   activate(given: { silent?: boolean } = {}): void {
+    if (this.modelsOnceActive !== undefined) {
+      this.models = this.modelsOnceActive;
+    }
     const index = this.transforms.indexOf(this.config);
     if (index !== -1) {
       this.transforms.splice(index, 1);
@@ -268,6 +278,14 @@ export class FakeServer {
     return found === undefined
       ? undefined
       : `${found.providerID}/${found.id}${found.variant === undefined ? "" : `#${found.variant}`}`;
+  }
+
+  /** Admits a prompt as OpenCode does once activation has ended: every `prompt` hook runs before the session does. */
+  async prompt(): Promise<void> {
+    for (const callback of this.hooks.get("prompt") ?? []) {
+      // The plugin's prompt hook reads nothing from its event.
+      await (callback as unknown as () => Promise<void> | void)();
+    }
   }
 
   /** Runs a session hook as OpenCode does before a request, and returns the options the request goes out with. */
@@ -341,6 +359,7 @@ export class FakeServer {
           this.built = undefined;
         },
         list: async () => {
+          await this.listGate;
           if (this.listFailure !== undefined) {
             throw new Error(this.listFailure);
           }
@@ -502,6 +521,14 @@ export class FakeTui {
   route: { type: "home" } | { type: "session"; sessionID: string } = {
     type: "home",
   };
+  /** The sessions the TUI has synced, with the model each stores. */
+  readonly sessions = new Map<
+    string,
+    { model?: { providerID: string; id: string; variant?: string } }
+  >();
+  /** The model the prompt would send with: the session's own, or a choice the user has not sent yet. */
+  selected:
+    { providerID: string; modelID: string; variant?: string } | undefined;
   view: (input: unknown) => Promise<unknown> = async () => ({});
   select: (input: unknown) => Promise<unknown> = async () => ({});
   subscribeFailure: string | undefined;
@@ -598,7 +625,6 @@ export class FakeTui {
       };
     const context = {
       location: this.location,
-      data: { location: { model: { list: () => this.models } } },
       client: {
         rpc: () => ({
           view: call("view"),
@@ -659,8 +685,15 @@ export class FakeTui {
           this.layers.push(factory());
         },
       },
+      data: {
+        session: {
+          get: (sessionID: string) => this.sessions.get(sessionID),
+        },
+        location: { model: { list: () => this.models } },
+      },
       ui: {
         router: { current: () => this.route },
+        model: { current: () => this.selected },
         toast: {
           show: (toast: FakeToast) => {
             this.toasts.push(toast);

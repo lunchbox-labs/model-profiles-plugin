@@ -75,6 +75,7 @@ async function start(
     directory?: string | null;
     environment?: NodeJS.ProcessEnv;
     prepare?: (tui: FakeTui) => void;
+    subscribeHealthyAfter?: number;
   } = {},
 ) {
   const tui = new FakeTui(
@@ -113,7 +114,13 @@ async function start(
   const cleanup = await createTuiPlugin(
     host,
     given.viewer === "missing" ? undefined : loadViewer,
-    { subscribeRetryDelay: 1, environment: given.environment ?? {} },
+    {
+      subscribeRetryDelay: 1,
+      environment: given.environment ?? {},
+      ...(given.subscribeHealthyAfter === undefined
+        ? {}
+        : { subscribeHealthyAfter: given.subscribeHealthyAfter }),
+    },
   ).setup(tui.context());
   let stopped = false;
   const stop = async () => {
@@ -702,6 +709,27 @@ test("after three failed subscriptions in a row the TUI stops trying until /mode
   assert.equal(subscribeAttemptLimit, 3);
 });
 
+test("a subscription that stayed open a while starts the count of failures again", async (t) => {
+  const { tui } = await start(t, { subscribeHealthyAfter: 30 });
+  // The server restarts now and then over a long lifetime; each stream had been open for a while.
+  for (let ended = 1; ended <= subscribeAttemptLimit + 1; ended += 1) {
+    await pause(40);
+    await tui.endStreams("changed");
+    await eventually(
+      () => tui.subscriptions === ended + 1,
+      `not subscribed again after stream ${ended} ended`,
+    );
+  }
+  assert.equal(tui.listenerCount("changed"), 1);
+  // Streams that end at once still count, and stop the TUI as before.
+  for (let ended = 0; ended < subscribeAttemptLimit; ended += 1) {
+    await tui.endStreams("changed");
+    await pause(5);
+  }
+  await pause();
+  assert.equal(tui.listenerCount("changed"), 0);
+});
+
 test("a report for another workspace in the same directory is not this TUI's", async (t) => {
   const { tui } = await start(t, {
     prepare: (prepared) => {
@@ -886,6 +914,66 @@ test("a pick made in a session names it, and the toast says what the pick did to
       sessionID: "ses_1",
     });
   }
+});
+
+test("a session with a model choice not sent yet is left to it, and the toast says so", async (t) => {
+  const { tui, dialog, toast } = await start(t);
+  tui.route = { type: "session", sessionID: "ses_1" };
+  tui.sessions.set("ses_1", {
+    model: { providerID: "anthropic", id: "claude-opus" },
+  });
+  tui.select = async () => ({
+    view: { report: report({ profile: "home", profileSource: "saved" }) },
+  });
+  // The model the prompt would send is another one: picked by hand, or the model of an agent switched to.
+  tui.selected = { providerID: "openai", modelID: "gpt-6", variant: "high" };
+  tui.press("model-profiles.config");
+  (await dialog(1)).choose("profile:home");
+  assert.equal(
+    (await toast(1)).message,
+    "Using home for new sessions; this session was left alone, since it has a model or agent choice you have not sent yet.",
+  );
+  assert.deepEqual(tui.calls.at(-1)?.input, { profile: "home" });
+
+  // The prompt's model is the session's own, and "default" is no variant, as OpenCode has it.
+  tui.selected = { providerID: "anthropic", modelID: "claude-opus" };
+  tui.sessions.set("ses_1", {
+    model: { providerID: "anthropic", id: "claude-opus", variant: "default" },
+  });
+  tui.press("model-profiles.config");
+  (await dialog(2)).choose("profile:home");
+  await toast(2);
+  assert.deepEqual(tui.calls.at(-1)?.input, {
+    profile: "home",
+    sessionID: "ses_1",
+  });
+});
+
+test("a builtins entry a built-in does not use is shown on its ref, not as a problem", async (t) => {
+  const { tui, dialog } = await start(t, {
+    view: {
+      report: report(),
+      yielded: [{ agent: "title", ref: "support", model: "openai/gpt-6-luna" }],
+    },
+  });
+  assert.equal(tui.toasts.length, 0);
+  tui.press("model-profiles.config");
+  const list = await dialog(1);
+  assert.equal(
+    list.options.find((option) => option.value === "ref:support")?.description,
+    "title; title keeps its own model",
+  );
+  assert.equal(
+    list.options.some((option) => option.value.startsWith("notice:")),
+    false,
+  );
+  list.choose("ref:support");
+  const details = await dialog(2);
+  assert.deepEqual(
+    details.options.find((option) => option.title === "Not used by")
+      ?.description,
+    "title, which sets openai/gpt-6-luna itself",
+  );
 });
 
 test("a pick made in the TUI reaches the server plugin and changes the agents' models", async (t) => {

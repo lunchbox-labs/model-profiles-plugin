@@ -36,6 +36,11 @@ export const subscribeAttemptLimit = 3;
 export interface TuiRuntime {
   /** How long to wait before subscribing to the server's problems again after the stream fails or ends. */
   subscribeRetryDelay: number;
+  /**
+   * How long a subscription must have stayed open for its end to count as the first one, in milliseconds; a minute
+   * by default. A stream that ends when the server restarts now and then is not a subscription that keeps failing.
+   */
+  subscribeHealthyAfter?: number;
   /** The terminal's environment, whose profile variable is compared with the server's. */
   environment: NodeJS.ProcessEnv;
 }
@@ -193,7 +198,8 @@ function registerModelConfig(
   let listenFailures = 0;
   /**
    * Listens for the server's problems. The stream ends when the server restarts, so it is opened again after a
-   * delay; after `subscribeAttemptLimit` failures in a row it stays closed until /model-config opens.
+   * delay; after `subscribeAttemptLimit` failures in a row it stays closed until /model-config opens. An event, or a
+   * stream that stayed open for a while, starts the count again.
    */
   const listen = (): void => {
     if (listening || stopped()) {
@@ -202,6 +208,7 @@ function registerModelConfig(
     listening = true;
     const run = async (): Promise<void> => {
       while (!stopped()) {
+        const opened = Date.now();
         try {
           for await (const event of server().events.subscribe("changed", {
             signal: stopping.signal,
@@ -216,6 +223,9 @@ function registerModelConfig(
         }
         if (stopped()) {
           return;
+        }
+        if (Date.now() - opened >= (runtime.subscribeHealthyAfter ?? 60_000)) {
+          listenFailures = 0;
         }
         listenFailures += 1;
         if (listenFailures >= subscribeAttemptLimit) {
@@ -237,6 +247,38 @@ function registerModelConfig(
   };
   listen();
 
+  /** The session on screen, if any. */
+  const readRoute = (): string | undefined => {
+    try {
+      const route = context.ui.router.current();
+      return route.type === "session" ? route.sessionID : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  /**
+   * Whether the prompt's selected model differs from the one the session stores. It does after the user picked a
+   * model, or switched to an agent with another model, without sending a prompt since.
+   */
+  const hasUnsentChoice = (sessionID: string): boolean => {
+    try {
+      const stored = context.data.session.get(sessionID)?.model;
+      const selected = context.ui.model.current();
+      if (stored === undefined || selected === undefined) {
+        return false;
+      }
+      const variant = (value: string | undefined) =>
+        value === undefined || value === "default" ? undefined : value;
+      return (
+        stored.providerID !== selected.providerID ||
+        stored.id !== selected.modelID ||
+        variant(stored.variant) !== variant(selected.variant)
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const choose = async (view: ModelConfigView, choice: ModelConfigChoice) => {
     const label =
       choice.kind === "save"
@@ -246,14 +288,14 @@ function registerModelConfig(
     let report: ModelProfilesReport | undefined;
     let notApplied: string | undefined;
     let session: SessionOutcome | undefined;
+    const route = readRoute();
+    const unsent = route !== undefined && hasUnsentChoice(route);
     try {
-      const route = context.ui.router.current();
       const result = readSelectResult(
         await server().select(
-          selectInput(
-            choice,
-            route.type === "session" ? route.sessionID : undefined,
-          ),
+          // A session with a choice the user has not sent yet is theirs to move: the TUI applies that choice with
+          // the next prompt, whatever the server switched the session to.
+          selectInput(choice, unsent ? undefined : route),
           here(),
         ),
       );
@@ -294,7 +336,12 @@ function registerModelConfig(
       fresh.length > 0 || (session !== undefined && "failed" in session)
         ? "warning"
         : "success",
-      [pickLine(using, session), ...fallbackToastLines(fresh)],
+      [
+        unsent
+          ? `${using} for new sessions; this session was left alone, since it has a model or agent choice you have not sent yet.`
+          : pickLine(using, session),
+        ...fallbackToastLines(fresh),
+      ],
     );
   };
 
@@ -416,7 +463,12 @@ function registerModelConfig(
     const showRef = async (ref: RefResolution): Promise<boolean> => {
       let selected: string | undefined;
       while (current()) {
-        const options = modelRefOptions(host, ref, listedProviders(context));
+        const options = modelRefOptions(
+          host,
+          ref,
+          listedProviders(context),
+          view.yielded,
+        );
         const value = await select(
           {
             title: `Model ref: ${ref.ref}`,
@@ -464,6 +516,7 @@ function registerModelConfig(
           defaultProfile: view.defaultProfile,
           notices: report.notices,
           labels,
+          ...(view.yielded === undefined ? {} : { ownModels: view.yielded }),
         }),
         current: selected,
       });

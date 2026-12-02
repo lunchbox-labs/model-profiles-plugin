@@ -111,6 +111,13 @@ function sourceLabel(host: Host, source: ProfileSource): string {
   }
 }
 
+/** A built-in agent whose `builtins` entry is not used, because the agent sets a model of its own. */
+export interface OwnModelAgent {
+  agent: string;
+  ref: string;
+  model: string;
+}
+
 export interface ModelConfigViewInput {
   report: ModelProfilesReport;
   /** Profiles in models.jsonc now, which may be newer than the report. */
@@ -125,12 +132,28 @@ export interface ModelConfigViewInput {
     pending?: string;
     overridden?: string;
   };
+  /** Shown on the ref's row where the host's adapter reports them. */
+  ownModels?: readonly OwnModelAgent[];
 }
 
 export type ModelConfigChoice =
   { kind: "save"; profile: string | null } | { kind: "followDefaultProfile" };
 
 const followDefaultProfileValue = "follow-default-profile";
+
+/** The agents that use a ref, and the built-ins its `builtins` entry would have given it but that set a model themselves. */
+function agentsLabel(
+  ref: RefResolution,
+  ownModels: readonly OwnModelAgent[],
+): string {
+  const parts = [
+    ...(ref.agents.length === 0 ? [] : [ref.agents.join(", ")]),
+    ...ownModels
+      .filter((entry) => entry.ref === ref.ref)
+      .map((entry) => `${entry.agent} keeps its own model`),
+  ];
+  return parts.length === 0 ? "No agents" : parts.join("; ");
+}
 
 export function modelConfigOptions(
   host: Host,
@@ -183,8 +206,7 @@ export function modelConfigOptions(
       title: `${ref.ref} → ${modelLabel(host, ref)}`,
       value: `ref:${ref.ref}`,
       category: "Model refs",
-      description:
-        ref.agents.length === 0 ? "No agents" : ref.agents.join(", "),
+      description: agentsLabel(ref, input.ownModels ?? []),
       footer:
         ref.source === "unresolved" || ref.unavailable === true
           ? "fallback"
@@ -224,6 +246,7 @@ export function modelRefOptions(
   host: Host,
   ref: RefResolution,
   providers: readonly ConnectedProvider[] = [],
+  ownModels: readonly OwnModelAgent[] = [],
 ): SelectOption[] {
   const identifier = ref.model ?? "";
   const separator = identifier.indexOf("/");
@@ -243,6 +266,13 @@ export function modelRefOptions(
           ? "Availability not checked"
           : "Available",
     ],
+    // A `builtins` entry applies only to a built-in without a model of its own.
+    ...ownModels
+      .filter((entry) => entry.ref === ref.ref)
+      .map((entry): [string, string] => [
+        "Not used by",
+        `${entry.agent}, which sets ${entry.model} itself`,
+      ]),
   ];
   const parameters =
     ref.parameters ??
