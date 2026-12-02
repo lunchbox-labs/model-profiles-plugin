@@ -1,9 +1,17 @@
-import type { TuiDialogSelectOption } from "@opencode-ai/plugin/tui";
 import type { Host } from "./host.ts";
 import type { ModelProfilesReport } from "./report.ts";
 import { type ProfileSource, unavailableModelNotice } from "./resolution.ts";
 import type { SavedProfile } from "./selection.ts";
 import { isRecord } from "./models-file.ts";
+
+/** A row of a select dialog, in the shape both plugin APIs take. */
+export interface SelectOption {
+  title: string;
+  value: string;
+  description?: string;
+  footer?: string;
+  category?: string;
+}
 
 export function profileLabel(profile: string | null): string {
   return profile ?? "Defaults only";
@@ -121,7 +129,7 @@ const followDefaultProfileValue = "follow-default-profile";
 export function modelConfigOptions(
   host: Host,
   input: ModelConfigViewInput,
-): TuiDialogSelectOption<string>[] {
+): SelectOption[] {
   const { report, savedProfile, defaultProfile } = input;
   const profileCategory =
     report.environmentProfile === undefined
@@ -210,7 +218,7 @@ export function modelRefOptions(
   host: Host,
   ref: RefResolution,
   providers: readonly ConnectedProvider[] = [],
-): TuiDialogSelectOption<string>[] {
+): SelectOption[] {
   const identifier = ref.model ?? "";
   const separator = identifier.indexOf("/");
   const fields: [string, string][] = [

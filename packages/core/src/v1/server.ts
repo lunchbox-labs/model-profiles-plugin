@@ -1,9 +1,9 @@
-import type { Plugin, PluginInput, PluginModule } from "@opencode-ai/plugin";
+import type { Plugin, PluginInput, PluginModule } from "@kilocode/plugin";
 import {
   modelsFilePath,
   resolveModelProfiles,
   stripModelRefs,
-} from "./apply.ts";
+} from "../apply.ts";
 import {
   assignmentsAreStale,
   availabilityKey,
@@ -17,17 +17,17 @@ import {
   rememberAvailableModels,
   staleDirections,
 } from "./fallback.ts";
-import type { Host } from "./host.ts";
-import { isRecord } from "./models-file.ts";
+import type { V1Host } from "./host.ts";
+import { isRecord } from "../models-file.ts";
 import { publishReport } from "./report.ts";
-import { type RefAssignment, restoreOwnSampling } from "./resolution.ts";
+import { type RefAssignment, restoreOwnSampling } from "../resolution.ts";
 import {
   cacheDirectory,
   dataDirectory,
   selectionFilePath,
   stateDirectory,
   worktreeRoot,
-} from "./selection.ts";
+} from "../selection.ts";
 
 const logService = "model-profiles";
 const toastTitle = "Model Profiles";
@@ -85,7 +85,7 @@ const reloadAttemptLimit = 3;
 
 /** Toasts for a reload that is held back or given up, worded by which way the refs changed. */
 function reloadNotices(
-  host: Host,
+  host: V1Host,
   directions: { nowUnavailable: boolean; availableAgain: boolean },
   outcome: "waitingForTerminals" | "gaveUp",
 ): string[] {
@@ -155,7 +155,7 @@ function modelName(value: unknown): string | undefined {
  * prompt).
  */
 function createFallbacks(
-  host: Host,
+  host: V1Host,
   input: PluginInput,
   getApplied: () => Applied,
 ) {
@@ -483,11 +483,8 @@ function createFallbacks(
   };
 }
 
-/**
- * The server plugin for a host: the root and `./server` export of its package. Its type is the one the OpenCode
- * package has always declared, which fits the host's PluginModule.
- */
-export function createServerPlugin(host: Host): {
+/** The server plugin for a host on the OpenCode 1 plugin API: the root and `./server` export of its package. */
+export function createServerPlugin(host: V1Host): {
   id: string;
   server: Plugin;
 } {

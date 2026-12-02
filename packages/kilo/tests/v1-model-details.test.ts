@@ -6,18 +6,20 @@ import { test } from "node:test";
 import type {
   TuiDialogAlertProps,
   TuiDialogSelectProps,
-} from "@opencode-ai/plugin/tui";
+} from "@kilocode/plugin/tui";
 import {
   type ModelProfilesReport,
   applyModelRefs,
-  createTuiPlugin,
   modelRefOptions,
   parseModelsDocument,
+} from "@lunchbox-labs/model-profiles-core";
+import {
+  createTuiPlugin,
   publishReport,
   readReport,
-} from "@lunchbox-labs/model-profiles-core";
-import { host as opencode } from "../src/host.ts";
-import { host as kilo } from "../../kilo/src/host.ts";
+} from "@lunchbox-labs/model-profiles-core/v1";
+import { host as kilo } from "../src/host.ts";
+import { host as opencode } from "./plain-host/host.ts";
 
 const models = JSON.stringify({
   defaults: {

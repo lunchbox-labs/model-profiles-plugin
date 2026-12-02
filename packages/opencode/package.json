@@ -1,6 +1,6 @@
 {
   "name": "@lunchbox-labs/opencode-model-profiles",
-  "version": "0.3.3",
+  "version": "1.0.0",
   "description": "Pick agent models by name, with defaults and per-worktree profiles",
   "license": "MIT",
   "type": "module",
@@ -42,12 +42,12 @@
     "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "1.19.6",
-    "@opencode-ai/sdk": "1.19.6",
-    "@opentui/core": "0.4.5",
-    "@opentui/keymap": "0.4.5",
-    "@opentui/solid": "0.4.5",
-    "solid-js": "1.9.12"
+    "@opencode/plugin": "2.4.3",
+    "@opencode/theme": "2.4.3",
+    "@opentui/core": "0.9.9",
+    "@opentui/keymap": "0.9.9",
+    "@opentui/solid": "0.9.9",
+    "solid-js": "1.9.17"
   },
   "publishConfig": {
     "access": "public",

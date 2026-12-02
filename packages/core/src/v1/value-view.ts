@@ -1,4 +1,4 @@
-import type { TuiPluginApi } from "@opencode-ai/plugin/tui";
+import type { TuiPluginApi } from "@kilocode/plugin/tui";
 import type * as OpenTui from "@opentui/core";
 
 type DialogElement = ReturnType<TuiPluginApi["ui"]["DialogAlert"]>;

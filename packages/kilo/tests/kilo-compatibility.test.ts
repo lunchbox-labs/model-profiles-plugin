@@ -5,12 +5,12 @@ import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  type Host,
   type ModelProfilesReport,
-  readReport,
   restoreOwnSampling,
 } from "@lunchbox-labs/model-profiles-core";
+import { type V1Host, readReport } from "@lunchbox-labs/model-profiles-core/v1";
 import * as core from "@lunchbox-labs/model-profiles-core";
+import * as v1 from "@lunchbox-labs/model-profiles-core/v1";
 import { host } from "../src/host.ts";
 import server from "../src/server.ts";
 import tui from "../src/tui.ts";
@@ -18,14 +18,14 @@ import tui from "../src/tui.ts";
 /** The core takes the host first; the tests call its functions as the Kilo package does. */
 const forHost =
   <Rest extends unknown[], Result>(
-    run: (host: Host, ...rest: Rest) => Result,
+    run: (host: V1Host, ...rest: Rest) => Result,
   ) =>
   (...rest: Rest): Result =>
     run(host, ...rest);
 const modelsFilePath = forHost(core.modelsFilePath);
-const providerSetupKey = forHost(core.providerSetupKey);
+const providerSetupKey = forHost(v1.providerSetupKey);
 const parseModelsDocument = forHost(core.parseModelsDocument);
-const publishReport = forHost(core.publishReport);
+const publishReport = forHost(v1.publishReport);
 const applyModelRefs = forHost(core.applyModelRefs);
 const selectProfile = forHost(core.selectProfile);
 const unavailableModelNotices = forHost(core.unavailableModelNotices);
@@ -364,7 +364,7 @@ test("Kilo organization selectors isolate availability and keep credentials out 
     availabilityFilePath,
     knownAvailableModels,
     rememberAvailableModels,
-  } = core;
+  } = v1;
   const state = path.join(root, "state");
   const directory = path.join(root, "project");
   const personal = await providerSetupKey({}, {}, directories);

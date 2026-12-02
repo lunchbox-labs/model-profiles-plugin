@@ -1,0 +1,6 @@
+{
+  // The adapter for the OpenCode 1 plugin API is typed against Kilo's plugin
+  // types and the @opentui copies Kilo bundles, as the Kilo package maps them.
+  "extends": "../../../kilo/tsconfig.json",
+  "include": ["./**/*.ts"]
+}

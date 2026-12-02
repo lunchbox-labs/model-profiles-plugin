@@ -1,4 +1,17 @@
 {
   "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Kilo's plugin types name @opentui/*, which resolves to the copies this
+    // package pins: the versions Kilo bundles. The core's adapter for the
+    // OpenCode 1 plugin API is checked with the same mapping.
+    "paths": {
+      "@opentui/core": ["./node_modules/@opentui/core/index.d.ts"],
+      "@opentui/keymap": ["./node_modules/@opentui/keymap/src/index.d.ts"],
+      "@opentui/keymap/extras": [
+        "./node_modules/@opentui/keymap/src/extras/index.d.ts"
+      ],
+      "@opentui/solid": ["./node_modules/@opentui/solid/index.d.ts"]
+    }
+  },
   "include": ["src/**/*.ts", "tests/**/*.ts"]
 }

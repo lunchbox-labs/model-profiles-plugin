@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  agentOnlyKeys,
   cacheDirectory,
   configurationDirectory,
   dataDirectory,
   modelsFilePath,
   parseModelsDocument,
   processProfile,
-  providerSetupKey,
   stateDirectory,
 } from "@lunchbox-labs/model-profiles-core";
 import { host } from "../src/host.ts";
@@ -105,46 +104,83 @@ test("OpenCode's XDG directories keep a stray line break, as OpenCode itself doe
   );
 });
 
-test("the provider setup reads the catalog OpenCode caches for OPENCODE_MODELS_URL, and models.json without it", async (t) => {
-  const root = await mkdtemp(path.join(tmpdir(), "opencode-models-source-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const directories = { data: root, cache: root };
-  const source = "https://catalog.example.invalid";
-  const hash = createHash("sha1").update(source).digest("hex");
-  await writeFile(
-    path.join(root, "models.json"),
-    JSON.stringify({ usual: { env: ["USUAL_CONNECTION"] } }),
+test("a ref's model may carry its variant after #, as OpenCode writes model references", () => {
+  const { document, notices } = parseModelsDocument(
+    host,
+    JSON.stringify({
+      defaults: {
+        inline: "openai/gpt-6#high",
+        object: { model: "openrouter/openai/gpt-6#low" },
+        explicit: { model: "openai/gpt-6#low", variant: "high" },
+        plain: "openai/gpt-6",
+        empty: "openai/gpt-6#",
+        twice: "openai/gpt-6#a#b",
+      },
+    }),
+    "models.jsonc",
   );
-  await writeFile(
-    path.join(root, `models-${hash}.json`),
-    JSON.stringify({ custom: { env: ["CUSTOM_CONNECTION"] } }),
+  assert.deepEqual(document.defaults, {
+    inline: { model: "openai/gpt-6", variant: "high" },
+    object: { model: "openrouter/openai/gpt-6", variant: "low" },
+    explicit: { model: "openai/gpt-6", variant: "high" },
+    plain: { model: "openai/gpt-6" },
+  });
+  assert.deepEqual(notices, [
+    'defaults.empty is not "provider/model", "provider/model#variant" or an object with such a "model"; skipped.',
+    'defaults.twice is not "provider/model", "provider/model#variant" or an object with such a "model"; skipped.',
+  ]);
+});
+
+test("a ref leaves out OpenCode 2's agent keys as well as OpenCode 1's, and schema.json rejects the same keys", async () => {
+  const { document, notices } = parseModelsDocument(
+    host,
+    JSON.stringify({
+      defaults: {
+        coding: {
+          model: "openai/gpt-6",
+          system: "Be brief.",
+          permissions: [],
+          prompt: "Be brief.",
+          reasoningEffort: "high",
+        },
+      },
+    }),
+    "models.jsonc",
   );
-  const changesWith = async (
-    environment: NodeJS.ProcessEnv,
-    variable: string,
-  ): Promise<boolean> =>
-    (await providerSetupKey(host, {}, environment, directories)) !==
-    (await providerSetupKey(
-      host,
-      {},
-      { ...environment, [variable]: "present" },
-      directories,
-    ));
-  // Unset, empty or the default source all read models.json, as OpenCode does.
-  for (const environment of [
-    {},
-    { OPENCODE_MODELS_URL: "" },
-    { OPENCODE_MODELS_URL: "https://models.opencode.ai" },
-  ]) {
-    assert.equal(await changesWith(environment, "USUAL_CONNECTION"), true);
-    assert.equal(await changesWith(environment, "CUSTOM_CONNECTION"), false);
-  }
-  const custom = { OPENCODE_MODELS_URL: source };
-  assert.equal(await changesWith(custom, "CUSTOM_CONNECTION"), true);
-  assert.equal(await changesWith(custom, "USUAL_CONNECTION"), false);
-  // Kilo's variable means nothing to OpenCode.
-  assert.equal(
-    await changesWith({ KILO_MODELS_URL: source }, "CUSTOM_CONNECTION"),
-    false,
+  assert.deepEqual(document.defaults.coding, {
+    model: "openai/gpt-6",
+    options: { reasoningEffort: "high" },
+  });
+  assert.deepEqual(notices, [
+    "defaults.coding.system configures the agent, not its model; it is left out.",
+    "defaults.coding.permissions configures the agent, not its model; it is left out.",
+    "defaults.coding.prompt configures the agent, not its model; it is left out.",
+  ]);
+  const schema = JSON.parse(
+    await readFile(new URL("../schema.json", import.meta.url), "utf8"),
+  ) as {
+    properties: { builtins: { properties: Record<string, unknown> } };
+    $defs: {
+      refs: {
+        additionalProperties: {
+          oneOf: [unknown, { properties: Record<string, unknown> }];
+        };
+      };
+    };
+  };
+  const properties = schema.$defs.refs.additionalProperties.oneOf[1].properties;
+  assert.deepEqual(
+    Object.keys(properties)
+      .filter((key) => properties[key] === false)
+      .sort(),
+    [...agentOnlyKeys, ...(host.agentOnlyKeys ?? [])].sort(),
   );
+  assert.deepEqual(
+    Object.keys(schema.properties.builtins.properties).sort(),
+    [...host.builtInAgents].sort(),
+  );
+  const manifest = JSON.parse(
+    await readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ) as { name: string };
+  assert.equal(host.packageName, manifest.name);
 });

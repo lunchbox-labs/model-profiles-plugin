@@ -10,9 +10,9 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import type { Host } from "./host.ts";
-import { isRecord } from "./models-file.ts";
-import type { RefAssignment } from "./resolution.ts";
+import type { V1Host } from "./host.ts";
+import { isRecord } from "../models-file.ts";
+import type { RefAssignment } from "../resolution.ts";
 
 /**
  * Models connected providers offered when last checked, per instance directory and provider setup. The host keeps
@@ -34,7 +34,7 @@ export function knownRefModels(directory: string): ReadonlySet<string> {
 
 /**
  * Variables the provider loaders OpenCode and Kilo share read besides the catalog's lists, such as Bedrock's region
- * and profile. A host adds its own in `Host.loaderVariables`.
+ * and profile. A host adds its own in `V1Host.loaderVariables`.
  */
 const loaderVariables = [
   "AICORE_DEPLOYMENT_ID",
@@ -100,7 +100,7 @@ async function catalogVariables(
 }
 
 /** The file the host caches its models.dev catalog in: `models.json` for its default source, else one per source URL. */
-function catalogFileName(host: Host, environment: NodeJS.ProcessEnv): string {
+function catalogFileName(host: V1Host, environment: NodeJS.ProcessEnv): string {
   const configured = environment[host.modelsUrl.variable];
   const source =
     configured === undefined || configured === ""
@@ -118,7 +118,7 @@ function catalogFileName(host: Host, environment: NodeJS.ProcessEnv): string {
  * availability instead of overwriting each other's.
  */
 export async function providerSetupKey(
-  host: Host,
+  host: V1Host,
   config: Record<string, unknown>,
   environment: NodeJS.ProcessEnv,
   directories: { data: string; cache: string },

@@ -13,6 +13,7 @@ import {
   selectProfile,
 } from "./resolution.ts";
 import {
+  type SavedSelection,
   configurationDirectory,
   processProfile,
   readSavedSelection,
@@ -70,26 +71,52 @@ export interface ResolvedModelProfiles {
   assignments: RefAssignment[];
 }
 
-/** Replaces `config.agent` with resolved copies and returns what was applied; never throws for bad input files. */
-export async function resolveModelProfiles(
+/** Everything resolution reads from disk and the environment, so the resolution itself needs no I/O. */
+export interface ProfileInputs {
+  configFile: string;
+  worktree: string;
+  selectionFile: string;
+  loaded: LoadedModels;
+  saved: SavedSelection;
+  environmentProfile: string | undefined;
+  environment: NodeJS.ProcessEnv;
+}
+
+/** Reads models.jsonc and the worktree's saved choice; never throws for bad input files. */
+export async function loadProfileInputs(
   host: Host,
-  config: Record<string, unknown>,
-  input: ResolveInput,
-): Promise<ResolvedModelProfiles> {
+  input: Omit<ResolveInput, "availableModels">,
+): Promise<ProfileInputs> {
   const environment = input.environment ?? process.env;
   const selectionFile = selectionFilePath(
     stateDirectory(host, environment),
     input.worktree,
   );
-  const loaded: LoadedModels = await loadModelsDocument(host, input.configFile);
+  return {
+    configFile: input.configFile,
+    worktree: input.worktree,
+    selectionFile,
+    loaded: await loadModelsDocument(host, input.configFile),
+    saved: await readSavedSelection(selectionFile),
+    environmentProfile: processProfile(host, environment),
+    environment,
+  };
+}
+
+/** Replaces `config.agent` with resolved copies and returns what was applied, from inputs already read. */
+export function resolveLoadedProfiles(
+  host: Host,
+  config: Record<string, unknown>,
+  inputs: ProfileInputs,
+  availableModels?: ReadonlySet<string>,
+): ResolvedModelProfiles {
+  const { loaded, saved, environmentProfile } = inputs;
   const notices = [...loaded.notices];
   if (loaded.status === "missing" && usesModelRefs(config.agent)) {
     notices.push(
-      `No models file at ${input.configFile}; agents with a modelRef keep ${host.name}'s model.`,
+      `No models file at ${inputs.configFile}; agents with a modelRef keep ${host.name}'s model.`,
     );
   }
-  const environmentProfile = processProfile(host, environment);
-  const saved = await readSavedSelection(selectionFile);
   if (saved.notice !== undefined) {
     notices.push(saved.notice);
   }
@@ -104,8 +131,8 @@ export async function resolveModelProfiles(
     config.agent,
     loaded.document,
     selection.profile,
-    input.availableModels,
-    environment,
+    availableModels,
+    inputs.environment,
   );
   if (loaded.status === "loaded") {
     notices.push(...selection.notices, ...applied.notices);
@@ -115,9 +142,9 @@ export async function resolveModelProfiles(
   }
   const report: ModelProfilesReport = {
     version: 1,
-    configFile: input.configFile,
-    selectionFile,
-    worktree: input.worktree,
+    configFile: inputs.configFile,
+    selectionFile: inputs.selectionFile,
+    worktree: inputs.worktree,
     profiles: Object.keys(loaded.document.profiles),
     profile: selection.profile,
     profileSource: selection.source,
@@ -126,6 +153,20 @@ export async function resolveModelProfiles(
     notices,
   };
   return { report, assignments: applied.assignments };
+}
+
+/** Replaces `config.agent` with resolved copies and returns what was applied; never throws for bad input files. */
+export async function resolveModelProfiles(
+  host: Host,
+  config: Record<string, unknown>,
+  input: ResolveInput,
+): Promise<ResolvedModelProfiles> {
+  return resolveLoadedProfiles(
+    host,
+    config,
+    await loadProfileInputs(host, input),
+    input.availableModels,
+  );
 }
 
 /** The last resort when resolution fails unexpectedly: the host's models stay, and modelRef never reaches a provider. */

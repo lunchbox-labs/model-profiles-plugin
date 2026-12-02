@@ -1,4 +1,5 @@
-import { type Host, isRecord } from "@lunchbox-labs/model-profiles-core";
+import type { V1Host } from "@lunchbox-labs/model-profiles-core/v1";
+import { isRecord } from "@lunchbox-labs/model-profiles-core";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -34,7 +35,7 @@ export function kiloOrganization(
 }
 
 /** Kilo CLI 7.8: its directories, variables and built-in agents, and what it does differently from OpenCode. */
-export const host: Host = {
+export const host: V1Host = {
   name: "Kilo",
   packageName: "@lunchbox-labs/kilo-model-profiles",
   packageRoot: fileURLToPath(new URL("../", import.meta.url)),

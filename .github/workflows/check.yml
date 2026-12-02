@@ -18,7 +18,9 @@ jobs:
         # instead of main's run after the merge.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # The package test installs each packed plugin next to its host's plugin
+    # types; OpenCode's dependency tree takes minutes on Windows.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

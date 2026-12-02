@@ -33,7 +33,7 @@ const manifestsAt = (version, change = () => ({})) =>
           },
           publishConfig: { access: "public" },
           dependencies: { "jsonc-parser": "^3.3.1" },
-          devDependencies: { "@opencode-ai/plugin": "1.19.5" },
+          devDependencies: { "@opencode/plugin": "2.4.3" },
         }),
     ...change(index),
   }));

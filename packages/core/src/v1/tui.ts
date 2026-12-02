@@ -2,8 +2,8 @@ import type {
   TuiPlugin,
   TuiPluginApi,
   TuiPluginModule,
-} from "@opencode-ai/plugin/tui";
-import type { Host } from "./host.ts";
+} from "@kilocode/plugin/tui";
+import type { V1Host } from "./host.ts";
 import type { ValueViewer, ValueViewerLoader } from "./value-view.ts";
 import {
   type ModelConfigChoice,
@@ -14,14 +14,15 @@ import {
   selectedChoice,
   selectedNotice,
   unavailableModelNotices,
-} from "./model-config-view.ts";
-import { loadModelsDocument } from "./models-file.ts";
-import { type ModelProfilesReport, readReport } from "./report.ts";
+} from "../model-config-view.ts";
+import { loadModelsDocument } from "../models-file.ts";
+import type { ModelProfilesReport } from "../report.ts";
+import { readReport } from "./report.ts";
 import {
   clearSelection,
   readSavedSelection,
   saveSelection,
-} from "./selection.ts";
+} from "../selection.ts";
 
 const toastTitle = "Model Profiles";
 const pendingPickDelay = 750;
@@ -31,7 +32,7 @@ function errorText(error: unknown): string {
 }
 
 function registerModelConfig(
-  host: Host,
+  host: V1Host,
   api: TuiPluginApi,
   loadValueViewer?: ValueViewerLoader,
 ): void {
@@ -491,12 +492,9 @@ function registerModelConfig(
   announceFallbacks().catch(() => undefined);
 }
 
-/**
- * The TUI plugin for a host: the `./tui` export of its package. Its type is the one the OpenCode package has always
- * declared, which fits the host's TuiPluginModule.
- */
+/** The TUI plugin for a host on the OpenCode 1 plugin API: the `./tui` export of its package. */
 export function createTuiPlugin(
-  host: Host,
+  host: V1Host,
   loadValueViewer?: ValueViewerLoader,
 ): { id: string; tui: TuiPlugin } {
   const tui: TuiPlugin = (api) => {

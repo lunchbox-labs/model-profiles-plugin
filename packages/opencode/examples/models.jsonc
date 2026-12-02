@@ -3,7 +3,7 @@
   // Used when no profile is picked, and for any ref a profile leaves out.
   "defaults": {
     "reasoning": { "model": "openai/gpt-6-astra", "variant": "high" },
-    // Any model setting an OpenCode agent takes can go with the model.
+    // Provider options and sampling settings can go with the model.
     "coding": {
       "model": "openai/gpt-5.6-sol",
       "variant": "medium",
@@ -15,7 +15,7 @@
   "profiles": {
     "openai-latest": {
       "coding": { "model": "openai/gpt-6.1-sol", "variant": "medium" },
-      "support": { "model": "openai/gpt-6-luna", "variant": "medium" },
+      "support": "openai/gpt-6-luna#medium",
     },
     "anthropic-latest": {
       "reasoning": { "model": "anthropic/claude-opus-5-5", "variant": "high" },
@@ -24,7 +24,7 @@
     },
   },
   // Built-in agents have no frontmatter of their own; give them refs here,
-  // or set modelRef on their entry in opencode.jsonc.
+  // or declare a modelRef on their entry in opencode.jsonc.
   // Built-ins left out keep OpenCode's default model choice.
   "builtins": {
     "general": "coding",

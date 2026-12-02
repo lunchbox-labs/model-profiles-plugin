@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -14,50 +15,53 @@ import { basename, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import {
-  type Host,
   agentOnlyKeys,
-  assignmentsAreStale,
-  availabilityFilePath,
-  availableModels,
-  fallbackModel,
   fallbackToastLines,
-  knownAvailableModels,
-  knownRefModels,
-  readConnectedProviders,
-  readReport,
   readSavedSelection,
-  rememberAvailableModels,
   saveSelection,
   selectedChoice,
   selectedNotice,
   selectionFilePath,
 } from "@lunchbox-labs/model-profiles-core";
+import {
+  type V1Host,
+  assignmentsAreStale,
+  availabilityFilePath,
+  availableModels,
+  fallbackModel,
+  knownAvailableModels,
+  knownRefModels,
+  readConnectedProviders,
+  readReport,
+  rememberAvailableModels,
+} from "@lunchbox-labs/model-profiles-core/v1";
 import * as core from "@lunchbox-labs/model-profiles-core";
-import { host } from "../src/host.ts";
-import server from "../src/server.ts";
-import tui from "../src/tui.ts";
+import * as v1 from "@lunchbox-labs/model-profiles-core/v1";
+import { host } from "./plain-host/host.ts";
+import server from "./plain-host/server.ts";
+import tui from "./plain-host/tui.ts";
 
-/** The core takes the host first; the tests call its functions as the OpenCode package does. */
+/** The core takes the host first; the tests call its functions as a host package does. */
 const forHost =
   <Rest extends unknown[], Result>(
-    run: (host: Host, ...rest: Rest) => Result,
+    run: (host: V1Host, ...rest: Rest) => Result,
   ) =>
   (...rest: Rest): Result =>
     run(host, ...rest);
 const modelsFilePath = forHost(core.modelsFilePath);
 const resolveModelProfiles = forHost(core.resolveModelProfiles);
-const providerSetupKey = forHost(core.providerSetupKey);
+const providerSetupKey = forHost(v1.providerSetupKey);
 const modelConfigOptions = forHost(core.modelConfigOptions);
 const unavailableModelNotices = forHost(core.unavailableModelNotices);
 const parseModelsDocument = forHost(core.parseModelsDocument);
-const publishReport = forHost(core.publishReport);
+const publishReport = forHost(v1.publishReport);
 const applyModelRefs = forHost(core.applyModelRefs);
 const selectProfile = forHost(core.selectProfile);
 const cacheDirectory = forHost(core.cacheDirectory);
 const dataDirectory = forHost(core.dataDirectory);
 const processProfile = forHost(core.processProfile);
 const stateDirectory = forHost(core.stateDirectory);
-const { builtInAgents: builtInAgentNames, packageName } = host;
+const { packageName } = host;
 
 const realisticModels = `{
   // Comments and trailing commas are allowed.
@@ -999,20 +1003,6 @@ test("models no connected provider offers are reported, and toasts summarise sev
   ]);
 });
 
-test("schema.json allows exactly the built-in agent names under builtins", async () => {
-  const schema = JSON.parse(
-    await readFile(new URL("../schema.json", import.meta.url), "utf8"),
-  ) as { properties: { builtins: { properties: Record<string, unknown> } } };
-  assert.deepEqual(
-    Object.keys(schema.properties.builtins.properties).sort(),
-    [...builtInAgentNames].sort(),
-  );
-  const manifest = JSON.parse(
-    await readFile(new URL("../package.json", import.meta.url), "utf8"),
-  ) as { name: string };
-  assert.equal(packageName, manifest.name);
-});
-
 test("refs to models known to be unavailable are not applied, and agents keep their own model", () => {
   const { document } = documentOf(realisticModels);
   const agents = {
@@ -1718,8 +1708,10 @@ test("processes with different providers on one directory each keep their own sa
           ...inherited,
           ...environment,
           ...(withAnthropic ? { MODEL_PROFILES_TEST_API_KEY: "set" } : {}),
-          MODEL_PROFILES_SERVER: new URL("../src/server.ts", import.meta.url)
-            .href,
+          MODEL_PROFILES_SERVER: new URL(
+            "./plain-host/server.ts",
+            import.meta.url,
+          ).href,
           MODEL_PROFILES_DIRECTORY: directory,
           MODEL_PROFILES_PROVIDERS: withAnthropic
             ? "anthropic,openai"
@@ -2719,4 +2711,47 @@ test("a terminal that closes while a pending pick is checking is not missed", as
     "the check runs again once the attempt that saw the second terminal ends",
   );
   assert.equal(state.terminalChecks, 3);
+});
+
+test("the provider setup reads the catalog OpenCode caches for OPENCODE_MODELS_URL, and models.json without it", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-models-source-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directories = { data: root, cache: root };
+  const source = "https://catalog.example.invalid";
+  const hash = createHash("sha1").update(source).digest("hex");
+  await writeFile(
+    join(root, "models.json"),
+    JSON.stringify({ usual: { env: ["USUAL_CONNECTION"] } }),
+  );
+  await writeFile(
+    join(root, `models-${hash}.json`),
+    JSON.stringify({ custom: { env: ["CUSTOM_CONNECTION"] } }),
+  );
+  const changesWith = async (
+    environment: NodeJS.ProcessEnv,
+    variable: string,
+  ): Promise<boolean> =>
+    (await providerSetupKey({}, environment, directories)) !==
+    (await providerSetupKey(
+      {},
+      { ...environment, [variable]: "present" },
+      directories,
+    ));
+  // Unset, empty or the default source all read models.json, as OpenCode does.
+  for (const environment of [
+    {},
+    { OPENCODE_MODELS_URL: "" },
+    { OPENCODE_MODELS_URL: "https://models.opencode.ai" },
+  ]) {
+    assert.equal(await changesWith(environment, "USUAL_CONNECTION"), true);
+    assert.equal(await changesWith(environment, "CUSTOM_CONNECTION"), false);
+  }
+  const custom = { OPENCODE_MODELS_URL: source };
+  assert.equal(await changesWith(custom, "CUSTOM_CONNECTION"), true);
+  assert.equal(await changesWith(custom, "USUAL_CONNECTION"), false);
+  // Kilo's variable means nothing to OpenCode.
+  assert.equal(
+    await changesWith({ KILO_MODELS_URL: source }, "CUSTOM_CONNECTION"),
+    false,
+  );
 });

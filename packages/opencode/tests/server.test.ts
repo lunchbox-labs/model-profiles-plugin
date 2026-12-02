@@ -1,0 +1,711 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { type TestContext, test } from "node:test";
+import {
+  readSavedSelection,
+  saveSelection,
+} from "@lunchbox-labs/model-profiles-core";
+import {
+  type ModelConfigView,
+  type SelectResult,
+  createServerPlugin,
+  readAvailableModels,
+  watchAttemptLimit,
+} from "@lunchbox-labs/model-profiles-core/v2";
+import { host } from "../src/host.ts";
+import server from "../src/server.ts";
+import {
+  FakeServer,
+  agent,
+  eventually,
+  model,
+  pause,
+  temporaryProject,
+} from "./fakes.ts";
+
+const models = `{
+  // Refs every profile starts from.
+  "defaults": {
+    "reasoning": { "model": "openai/gpt-6#high", "temperature": 0.2, "reasoningEffort": "high" },
+    "coding": "openai/gpt-6-luna",
+    "support": "anthropic/claude-haiku",
+  },
+  "defaultProfile": "work",
+  "profiles": {
+    "work": { "coding": { "model": "anthropic/claude-opus", "top_p": 0.9, "thinking": { "budget": 4 } } },
+    "home": { "coding": "local/qwen" },
+  },
+  "builtins": { "title": "support", "explore": "support" },
+}`;
+
+const offered = [
+  model("openai/gpt-6", ["low", "high"]),
+  model("openai/gpt-6-luna"),
+  model("anthropic/claude-opus"),
+  model("anthropic/claude-haiku"),
+];
+
+/** A models file without profiles, to edit the one a test started with. */
+const plain = (coding: string) =>
+  `{ "defaults": { "reasoning": "openai/gpt-6#high", "coding": "${coding}" } }`;
+
+const stoppedWatching =
+  "Model Profiles stopped watching OpenCode for model and config changes, so refs may be out of date; opening /model-config checks them and starts watching again.";
+
+interface Started {
+  fake: FakeServer;
+  configFile: string;
+  environment: NodeJS.ProcessEnv;
+  warnings: () => string[];
+  view: () => Promise<ModelConfigView>;
+  select: (input: unknown) => Promise<SelectResult>;
+  stop: () => Promise<void>;
+}
+
+async function start(
+  t: TestContext,
+  given: {
+    models?: string | null;
+    agents?: FakeServer["agents"];
+    offered?: unknown;
+    options?: unknown;
+    environment?: NodeJS.ProcessEnv;
+    prepare?: (fake: FakeServer) => void;
+  } = {},
+): Promise<Started> {
+  const project = await temporaryProject(
+    t,
+    given.models === null ? undefined : (given.models ?? models),
+  );
+  const environment = { ...project.environment, ...given.environment };
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const fake = new FakeServer(project.directory, given.options);
+  fake.agents = given.agents ?? [
+    agent("build", { modelRef: "coding" }),
+    agent("plan", { modelRef: "reasoning" }),
+    agent("title"),
+    agent("explore"),
+    agent("general", { model: "openai/gpt-6-luna" }),
+  ];
+  fake.models = given.offered ?? offered;
+  given.prepare?.(fake);
+  const cleanup = await createServerPlugin(host, {
+    watchRetryDelay: 1,
+    environment,
+  }).setup(fake.context());
+  // OpenCode builds its agents before it runs anything with them.
+  fake.current();
+  let stopped = false;
+  const stop = async () => {
+    if (!stopped && typeof cleanup === "function") {
+      stopped = true;
+      await cleanup();
+    }
+  };
+  t.after(stop);
+  return {
+    fake,
+    configFile: project.configFile,
+    environment,
+    warnings: () => warn.mock.calls.map((call) => String(call.arguments[0])),
+    view: async () => (await fake.handlers.view({})) as ModelConfigView,
+    select: async (input) =>
+      (await fake.handlers.select(input)) as SelectResult,
+    stop,
+  };
+}
+
+test("the package's server export is a plugin definition with the id the TUI part calls", () => {
+  assert.equal(server.id, "model-profiles");
+  assert.equal(typeof server.setup, "function");
+});
+
+test("each agent gets its ref's model, and the declared modelRef never reaches a request body", async (t) => {
+  const { fake, view } = await start(t);
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+  assert.equal(fake.agentModel("plan"), "openai/gpt-6#high");
+  // Built-ins take their refs from models.jsonc; an agent with its own model and no ref keeps it.
+  assert.equal(fake.agentModel("title"), "anthropic/claude-haiku");
+  assert.equal(fake.agentModel("explore"), "anthropic/claude-haiku");
+  assert.equal(fake.agentModel("general"), "openai/gpt-6-luna");
+  for (const built of fake.current().values()) {
+    assert.deepEqual(built.request.body, {});
+  }
+  const { report, saved, defaultProfile } = await view();
+  assert.equal(report.profile, "work");
+  assert.equal(report.profileSource, "defaultProfile");
+  assert.deepEqual(report.profiles, ["work", "home"]);
+  assert.deepEqual(report.notices, []);
+  assert.equal(saved, undefined);
+  assert.equal(defaultProfile, "work");
+  assert.deepEqual(
+    report.refs.map((ref) => [ref.ref, ref.model, ref.source, ref.agents]),
+    [
+      ["coding", "anthropic/claude-opus", "profile", ["build"]],
+      ["reasoning", "openai/gpt-6", "defaults", ["plan"]],
+      ["support", "anthropic/claude-haiku", "defaults", ["title", "explore"]],
+    ],
+  );
+});
+
+test("the models file comes from the plugin's options, relative to the config directory", async (t) => {
+  const { environment, configFile } = await temporaryProject(t);
+  const custom = path.join(path.dirname(configFile), "team", "refs.jsonc");
+  await mkdir(path.dirname(custom), { recursive: true });
+  await writeFile(custom, `{ "defaults": { "coding": "openai/gpt-6-luna" } }`);
+  t.mock.method(console, "warn", () => undefined);
+  const fake = new FakeServer(path.dirname(configFile), {
+    configFile: "team/refs.jsonc",
+  });
+  fake.agents = [agent("build", { modelRef: "coding" })];
+  fake.models = offered;
+  const cleanup = await createServerPlugin(host, {
+    watchRetryDelay: 1,
+    environment,
+  }).setup(fake.context());
+  t.after(async () => {
+    if (typeof cleanup === "function") {
+      await cleanup();
+    }
+  });
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+  const view = (await fake.handlers.view({})) as ModelConfigView;
+  assert.equal(view.report.configFile, custom);
+});
+
+test("a ref whose model OpenCode does not offer is left unapplied and reported", async (t) => {
+  const { fake, view, warnings } = await start(t, {
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+  });
+  // The agent keeps the model OpenCode gives it, so OpenCode never has to refuse a request for a missing one.
+  assert.equal(fake.agentModel("build"), undefined);
+  assert.equal(fake.agentModel("plan"), "openai/gpt-6#high");
+  const { report } = await view();
+  assert.equal(report.profile, "home");
+  assert.equal(report.profileSource, "environment");
+  assert.equal(report.environmentProfile, "home");
+  const notice =
+    'Ref "coding" uses local/qwen, but provider "local" is not connected; build falls back to OpenCode\'s model until you fix the ref or pick another profile.';
+  assert.deepEqual(report.notices, [notice]);
+  assert.equal(
+    report.refs.find((ref) => ref.ref === "coding")?.unavailable,
+    true,
+  );
+  await eventually(
+    () => fake.emitted.length === 1,
+    "the TUI was not told about the fallback",
+  );
+  assert.deepEqual(fake.emitted, [
+    { name: "changed", data: { notices: [notice] } },
+  ]);
+  assert.deepEqual(warnings(), [`model-profiles: ${notice}`]);
+});
+
+test("refs are applied unchecked while OpenCode lists no models, and checked once it lists them", async (t) => {
+  const { fake, view } = await start(t, {
+    offered: [],
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+  });
+  // No provider has connected yet, so nothing says local/qwen is missing.
+  assert.equal(fake.agentModel("build"), "local/qwen");
+  assert.deepEqual((await view()).report.notices, []);
+  assert.equal(fake.reloads, 0);
+
+  fake.models = offered;
+  fake.stream.push({
+    type: "model.updated",
+    location: { directory: fake.directory },
+  });
+  await eventually(() => fake.reloads === 1, "the agents were not reloaded");
+  assert.equal(fake.agentModel("build"), undefined);
+  assert.equal((await view()).report.notices.length, 1);
+
+  // The same list again changes nothing, so the agents are not rebuilt for it.
+  fake.stream.push({
+    type: "model.updated",
+    location: { directory: fake.directory },
+  });
+  await pause();
+  assert.equal(fake.reloads, 1);
+
+  // Every provider disconnects: nothing is known to be missing again.
+  fake.models = [];
+  fake.stream.push({
+    type: "model.updated",
+    location: { directory: fake.directory },
+  });
+  await eventually(() => fake.reloads === 2, "the agents were not reloaded");
+  assert.equal(fake.agentModel("build"), "local/qwen");
+  assert.deepEqual((await view()).report.notices, []);
+});
+
+test("a reload OpenCode refuses is logged and asked for again at the next refresh", async (t) => {
+  const { fake, configFile, view, warnings } = await start(t);
+  fake.reloadFailure = "agents are busy";
+  await writeFile(configFile, plain("openai/gpt-6-luna"));
+  fake.stream.push({ type: "config.updated" });
+  const refused =
+    "model-profiles: Could not refresh model refs (agents are busy); the last ones stay applied.";
+  await eventually(
+    () => warnings().includes(refused),
+    "the refused reload was not logged",
+  );
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+
+  // Nothing changed since, but the reload is still owed.
+  fake.reloadFailure = undefined;
+  await view();
+  assert.equal(fake.reloads, 1);
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+});
+
+test("a variant the model does not offer is dropped with a notice, and the model is still applied", async (t) => {
+  const { fake, view } = await start(t, {
+    models: `{ "defaults": {
+      "a": "openai/gpt-6#turbo",
+      "b": "openai/gpt-6#default",
+      "c": { "model": "openai/gpt-6", "variant": "low" },
+    } }`,
+    agents: [
+      agent("one", { modelRef: "a" }),
+      agent("two", { modelRef: "a" }),
+      agent("three", { modelRef: "b" }),
+      agent("four", { modelRef: "c" }),
+    ],
+  });
+  assert.equal(fake.agentModel("one"), "openai/gpt-6");
+  assert.equal(fake.agentModel("two"), "openai/gpt-6");
+  // "default" is OpenCode's name for a model without a variant, so it is always offered.
+  assert.equal(fake.agentModel("three"), "openai/gpt-6#default");
+  assert.equal(fake.agentModel("four"), "openai/gpt-6#low");
+  assert.deepEqual((await view()).report.notices, [
+    'Ref "a" asks for variant "turbo", which openai/gpt-6 does not offer; one, two use the model\'s default variant.',
+  ]);
+});
+
+test("a builtins entry for an agent this project does not have is reported instead of creating the agent", async (t) => {
+  const { fake, view } = await start(t, {
+    agents: [agent("build", { modelRef: "coding" }), agent("title")],
+  });
+  assert.equal(fake.current().has("explore"), false);
+  assert.equal(fake.agentModel("title"), "anthropic/claude-haiku");
+  assert.deepEqual((await view()).report.notices, [
+    "builtins.explore is ignored: OpenCode has no explore agent in this project.",
+  ]);
+});
+
+test("problems with a ref are reported and the other agents still get their models", async (t) => {
+  const { fake, view } = await start(t, {
+    agents: [
+      agent("build", { modelRef: "missing" }),
+      agent("plan", { modelRef: 3 }),
+      agent("review", { modelRef: "reasoning", model: "openai/gpt-6-luna" }),
+      agent("title"),
+      agent("explore"),
+    ],
+  });
+  assert.equal(fake.agentModel("build"), undefined);
+  assert.equal(fake.agentModel("plan"), undefined);
+  // A ref wins over the agent's own model.
+  assert.equal(fake.agentModel("review"), "openai/gpt-6#high");
+  assert.deepEqual(fake.current().get("plan")?.request.body, {});
+  const { notices } = (await view()).report;
+  assert.equal(notices.length, 2);
+  assert.match(notices[0], /^Agent plan has a modelRef that is not a ref name/);
+  assert.match(notices[1], /^Ref "missing" is not defined in profile "work"/);
+});
+
+test("without a models file, agents keep OpenCode's models and a declared modelRef is reported", async (t) => {
+  const { fake, view, configFile } = await start(t, { models: null });
+  assert.equal(fake.agentModel("build"), undefined);
+  assert.deepEqual(fake.current().get("build")?.request.body, {});
+  assert.deepEqual((await view()).report.notices, [
+    `No models file at ${configFile}; agents with a modelRef keep OpenCode's model.`,
+  ]);
+});
+
+test("a failure while applying refs never leaves the transform, and is reported", async (t) => {
+  const { fake, view, warnings } = await start(t, {
+    prepare: (prepared) => {
+      prepared.editorFailure = "editor went away";
+    },
+  });
+  // OpenCode turns a plugin off when its transform throws, which would also drop its hooks and RPC methods.
+  assert.doesNotThrow(() => fake.current());
+  const notice =
+    "Model refs were not applied (editor went away); agents keep OpenCode's models.";
+  const first = await view();
+  assert.deepEqual(first.report.notices, [notice]);
+  assert.deepEqual(first.report.refs, []);
+  assert.ok(warnings().includes(`model-profiles: ${notice}`));
+
+  // The next rebuild that works applies the refs again.
+  fake.editorFailure = undefined;
+  await writeFile(
+    first.report.configFile,
+    models.replace('"defaultProfile": "work",', ""),
+  );
+  const second = await view();
+  assert.deepEqual(second.report.notices, []);
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+});
+
+test("a request on the ref's model gets the ref's settings; one on another model keeps OpenCode's", async (t) => {
+  const { fake } = await start(t);
+  assert.deepEqual(
+    fake.request("generate", {
+      agent: "plan",
+      model: "openai/gpt-6",
+      options: { temperature: 1, maxTokens: 100 },
+    }),
+    { temperature: 0.2, maxTokens: 100, reasoningEffort: "high" },
+  );
+  // Nested provider options merge over what OpenCode built; the ref's values win.
+  assert.deepEqual(
+    fake.request("context", {
+      agent: "build",
+      model: "anthropic/claude-opus",
+      options: { thinking: { type: "enabled", budget: 1 } },
+    }),
+    { topP: 0.9, thinking: { type: "enabled", budget: 4 } },
+  );
+  assert.deepEqual(
+    fake.request("compaction", {
+      agent: "build",
+      model: "anthropic/claude-opus",
+    }),
+    { topP: 0.9, thinking: { budget: 4 } },
+  );
+  // A model picked by hand for the session is not the ref's model.
+  assert.deepEqual(
+    fake.request("generate", {
+      agent: "plan",
+      model: "openai/gpt-6-luna",
+      options: { temperature: 1 },
+    }),
+    { temperature: 1 },
+  );
+  // An agent without a ref, and a request with no agent the plugin knows, are left alone.
+  assert.deepEqual(
+    fake.request("generate", { agent: "general", model: "openai/gpt-6-luna" }),
+    {},
+  );
+  assert.deepEqual(
+    fake.request("generate", { agent: "unknown", model: "openai/gpt-6" }),
+    {},
+  );
+});
+
+test("title requests get the title agent's ref settings", async (t) => {
+  const { fake } = await start(t, {
+    models: `{
+      "defaults": { "support": { "model": "anthropic/claude-haiku", "temperature": 0.5 } },
+      "builtins": { "title": "support" },
+    }`,
+    agents: [agent("title")],
+  });
+  assert.deepEqual(fake.request("title", { model: "anthropic/claude-haiku" }), {
+    temperature: 0.5,
+  });
+  assert.deepEqual(fake.request("title", { model: "openai/gpt-6" }), {});
+});
+
+test("a ref that is no longer applied stops setting request settings", async (t) => {
+  const { fake, configFile, view } = await start(t);
+  await writeFile(
+    configFile,
+    `{ "defaults": { "coding": "openai/gpt-6-luna" } }`,
+  );
+  await view();
+  assert.equal(fake.agentModel("plan"), undefined);
+  assert.deepEqual(
+    fake.request("generate", { agent: "plan", model: "openai/gpt-6" }),
+    {},
+  );
+});
+
+test("a config change re-reads models.jsonc and reloads the agents; other locations' events are ignored", async (t) => {
+  const { fake, configFile } = await start(t);
+  assert.deepEqual(fake.stream.types, ["model.updated", "config.updated"]);
+  await writeFile(configFile, plain("openai/gpt-6-luna"));
+  fake.stream.push({
+    type: "config.updated",
+    location: { directory: path.join(fake.directory, "elsewhere") },
+  });
+  await pause();
+  assert.equal(fake.reloads, 0);
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+
+  // An event without a location is for every location.
+  fake.stream.push({ type: "config.updated" });
+  await eventually(() => fake.reloads === 1, "the agents were not reloaded");
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+});
+
+test("changes that arrive during a refresh share one more pass", async (t) => {
+  const { fake, configFile } = await start(t);
+  await writeFile(configFile, plain("openai/gpt-6-luna"));
+  for (let index = 0; index < 5; index += 1) {
+    fake.stream.push({ type: "config.updated" });
+  }
+  await eventually(() => fake.reloads >= 1, "the agents were not reloaded");
+  await pause();
+  assert.equal(fake.reloads, 1);
+});
+
+test("when OpenCode cannot list its models, refs stay checked against the last list", async (t) => {
+  const { fake, view, warnings } = await start(t, {
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+  });
+  fake.models = new Error("providers are restarting");
+  const { report } = await view();
+  assert.equal(report.notices.length, 1);
+  assert.equal(fake.agentModel("build"), undefined);
+  assert.equal(fake.reloads, 0);
+  assert.ok(
+    warnings().includes(
+      "model-profiles: Could not list OpenCode's models (providers are restarting); refs are checked against the last list.",
+    ),
+  );
+});
+
+test("a failed or ended event stream is subscribed to again, and changes made meanwhile are picked up", async (t) => {
+  const { fake, configFile, view, warnings } = await start(t);
+  const first = fake.stream;
+  await writeFile(configFile, plain("openai/gpt-6-luna"));
+  first.fail("connection reset");
+  await eventually(
+    () => fake.streams.length === 2,
+    "the plugin did not subscribe again",
+  );
+  await eventually(() => fake.reloads === 1, "the missed change was not read");
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+  assert.ok(
+    warnings().includes(
+      "model-profiles: OpenCode's event stream failed (connection reset).",
+    ),
+  );
+
+  // A stream that ends without an error is retried the same way.
+  fake.stream.end();
+  await eventually(
+    () => fake.streams.length === 3,
+    "the plugin did not subscribe after the stream ended",
+  );
+  assert.deepEqual((await view()).report.notices, []);
+});
+
+test("an event that arrives resets the count of failed subscriptions", async (t) => {
+  const { fake, view } = await start(t);
+  for (let round = 0; round < watchAttemptLimit + 2; round += 1) {
+    const stream = fake.stream;
+    stream.push({
+      type: "model.updated",
+      location: { directory: fake.directory },
+    });
+    stream.fail("connection reset");
+    await eventually(
+      () => fake.stream !== stream,
+      "the plugin did not subscribe again",
+    );
+  }
+  assert.deepEqual((await view()).report.notices, []);
+});
+
+test("after repeated failures the plugin stops watching and says so; opening /model-config starts it again", async (t) => {
+  const { fake, configFile, view, warnings } = await start(t);
+  fake.subscribeFailure = "events are unavailable";
+  fake.stream.fail("connection reset");
+  await eventually(
+    () => fake.emitted.length === 1,
+    "the TUI was not told that watching stopped",
+  );
+  assert.equal(fake.streams.length, 1);
+  assert.deepEqual(fake.emitted, [
+    { name: "changed", data: { notices: [stoppedWatching] } },
+  ]);
+  assert.ok(warnings().includes(`model-profiles: ${stoppedWatching}`));
+  assert.ok(
+    warnings().includes(
+      "model-profiles: OpenCode's event stream failed (events are unavailable).",
+    ),
+  );
+
+  // Nothing watches now, so an edit made after the last retry's check is not noticed until the dialog asks.
+  await pause();
+  await writeFile(configFile, plain("openai/gpt-6-luna"));
+  await pause();
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+
+  fake.subscribeFailure = undefined;
+  const { report } = await view();
+  assert.deepEqual(report.notices, []);
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+  assert.equal(fake.streams.length, 2);
+  await eventually(
+    () => fake.emitted.length === 2,
+    "the TUI was not told that the problem went away",
+  );
+  assert.deepEqual(fake.emitted[1], { name: "changed", data: { notices: [] } });
+
+  // Watching again, a later change is picked up without the dialog.
+  await writeFile(configFile, plain("anthropic/claude-haiku"));
+  fake.stream.push({ type: "config.updated" });
+  await eventually(
+    () => fake.agentModel("build") === "anthropic/claude-haiku",
+    "the change was not applied after watching resumed",
+  );
+});
+
+test("the TUI is told about problems only when they change, and a failed notification is logged", async (t) => {
+  const { fake, configFile, view, warnings } = await start(t, {
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+  });
+  await eventually(() => fake.emitted.length === 1, "no first notification");
+  // Rebuilding the agents with the same problem does not announce it again.
+  await fake.context().agent.reload();
+  fake.current();
+  await pause();
+  assert.equal(fake.emitted.length, 1);
+
+  fake.emitFailure = "no client";
+  await writeFile(configFile, plain("openai/gpt-6-luna"));
+  await view();
+  const failed =
+    "model-profiles: Could not tell the TUI about new problems (no client); /model-config still lists them.";
+  await eventually(
+    () => warnings().includes(failed),
+    "the failed notification was not logged",
+  );
+  assert.equal(fake.emitted.length, 1);
+
+  // What the TUI was not told is sent at the next announcement, here the next rebuild of the agents.
+  fake.emitFailure = undefined;
+  await fake.context().agent.reload();
+  fake.current();
+  await eventually(
+    () => fake.emitted.length === 2,
+    "the notification was not sent again",
+  );
+  assert.deepEqual(fake.emitted[1], {
+    name: "changed",
+    data: {
+      notices: [
+        'Profile "home" from OPENCODE_MODEL_PROFILE is not defined in models.jsonc; using defaults only.',
+      ],
+    },
+  });
+  assert.equal(warnings().filter((line) => line === failed).length, 1);
+});
+
+test("a pick is saved for the worktree and applied at once", async (t) => {
+  const { fake, select, view } = await start(t);
+  const result = await select({ profile: "home" });
+  assert.equal(result.error, undefined);
+  assert.equal(result.view.report.profile, "home");
+  assert.equal(result.view.report.profileSource, "saved");
+  assert.deepEqual(result.view.saved, { profile: "home" });
+  assert.equal(fake.reloads, 1);
+  assert.equal(fake.agentModel("build"), undefined);
+  assert.equal(result.view.report.notices.length, 1);
+  assert.deepEqual(await readSavedSelection(result.view.report.selectionFile), {
+    profile: "home",
+  });
+
+  // "Defaults only" is a pick too.
+  const defaults = await select({ profile: null });
+  assert.equal(defaults.view.report.profile, null);
+  assert.deepEqual(defaults.view.saved, { profile: null });
+  assert.equal(fake.agentModel("build"), "openai/gpt-6-luna");
+
+  // Following defaultProfile again removes the saved pick.
+  const followed = await select({ followDefaultProfile: true });
+  assert.equal(followed.error, undefined);
+  assert.equal(followed.view.saved, undefined);
+  assert.equal(followed.view.report.profile, "work");
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+  await assert.rejects(readFile(followed.view.report.selectionFile, "utf8"));
+  assert.deepEqual((await view()).report, followed.view.report);
+});
+
+test("a pick saved before the server started is used", async (t) => {
+  const project = await temporaryProject(t, models);
+  t.mock.method(console, "warn", () => undefined);
+  const fake = new FakeServer(project.directory);
+  fake.agents = [agent("build", { modelRef: "coding" })];
+  fake.models = [...offered, model("local/qwen")];
+  const plugin = createServerPlugin(host, {
+    watchRetryDelay: 1,
+    environment: project.environment,
+  });
+  const first = await plugin.setup(fake.context());
+  const { report } = (await fake.handlers.view({})) as ModelConfigView;
+  await saveSelection(report.selectionFile, report.worktree, "home");
+  if (typeof first === "function") {
+    await first();
+  }
+
+  const restarted = new FakeServer(project.directory);
+  restarted.agents = fake.agents;
+  restarted.models = fake.models;
+  const second = await plugin.setup(restarted.context());
+  t.after(async () => {
+    if (typeof second === "function") {
+      await second();
+    }
+  });
+  assert.equal(restarted.agentModel("build"), "local/qwen");
+});
+
+test("a pick that cannot be saved or read is answered with the reason and changes nothing", async (t) => {
+  const { fake, select, environment } = await start(t);
+  for (const input of [{}, { profile: "" }, { profile: 3 }, undefined]) {
+    const unread = await select(input);
+    assert.equal(unread.error, "The pick names no profile.");
+    assert.equal(unread.view.report.profile, "work");
+  }
+  // The state directory cannot be created where a file already is.
+  await rm(environment.XDG_STATE_HOME!, { recursive: true, force: true });
+  await writeFile(environment.XDG_STATE_HOME!, "");
+  const failed = await select({ profile: "home" });
+  assert.equal(typeof failed.error, "string");
+  assert.notEqual(failed.error, "");
+  assert.equal(failed.view.report.profile, "work");
+  assert.equal(failed.view.saved, undefined);
+  assert.equal(fake.reloads, 0);
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+});
+
+test("after the plugin is disposed it stops watching, refreshing and announcing", async (t) => {
+  const { fake, configFile, stop, view } = await start(t);
+  const stream = fake.stream;
+  await stop();
+  assert.equal(stream.aborted, true);
+  await pause();
+  assert.equal(fake.streams.length, 1);
+  await writeFile(configFile, plain("openai/gpt-6-luna"));
+  await view();
+  assert.equal(fake.reloads, 0);
+  assert.equal(fake.streams.length, 1);
+  assert.deepEqual(fake.emitted, []);
+});
+
+test("the model list is read whether OpenCode answers with the models or wraps them", () => {
+  const listed = [
+    model("openai/gpt-6", ["high"]),
+    { providerID: "openai" },
+    "openai/gpt-6-luna",
+  ];
+  for (const answer of [listed, { data: listed }]) {
+    const available = readAvailableModels(answer);
+    assert.deepEqual(
+      [...(available ?? [])],
+      [["openai/gpt-6", new Set(["high"])]],
+    );
+  }
+  // Nothing listed means availability is unknown, not that every model is missing.
+  for (const answer of [[], { data: [] }, undefined, null, "models"]) {
+    assert.equal(readAvailableModels(answer), undefined);
+  }
+});

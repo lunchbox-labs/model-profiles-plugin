@@ -1,4 +1,6 @@
 {
   "extends": "../../tsconfig.base.json",
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts"],
+  // src/v1 has its own tsconfig.json, which checks it against Kilo's types.
+  "exclude": ["src/v1"]
 }

@@ -13,8 +13,9 @@ export interface ModelChoice {
 }
 
 /**
- * Keys that configure an agent rather than its model: the host's own agent keys, and this plugin's `modelRef`. Any
- * other key a ref sets that is not a model setting goes into its `options`, as the host does for an agent entry.
+ * Keys that configure an agent rather than its model on every host: the agent keys of the OpenCode 1 config, and this
+ * plugin's `modelRef`. A host adds its own in `Host.agentOnlyKeys`. Any other key a ref sets that is not a model
+ * setting goes into its `options`.
  */
 export const agentOnlyKeys: ReadonlySet<string> = new Set([
   "name",
@@ -66,22 +67,46 @@ function isNonEmptyName(value: unknown): value is string {
 
 const modelIdentifierPattern = /^[^\s/]+\/\S+$/;
 
+/** Reads "provider/model", and "provider/model<separator>variant" on a host that writes variants that way. */
+function readModelIdentifier(
+  host: Host,
+  value: unknown,
+): ModelChoice | undefined {
+  if (typeof value !== "string" || !modelIdentifierPattern.test(value)) {
+    return undefined;
+  }
+  const separator = host.variantSeparator;
+  const variantStart =
+    separator === undefined
+      ? -1
+      : value.indexOf(separator, value.indexOf("/") + 1);
+  if (separator === undefined || variantStart < 0) {
+    return { model: value };
+  }
+  const model = value.slice(0, variantStart);
+  const variant = value.slice(variantStart + separator.length);
+  return modelIdentifierPattern.test(model) &&
+    variant !== "" &&
+    !variant.includes(separator)
+    ? { model, variant }
+    : undefined;
+}
+
 function readModelChoice(
+  host: Host,
   value: unknown,
   location: string,
   notices: string[],
 ): ModelChoice | undefined {
   if (typeof value === "string") {
-    return modelIdentifierPattern.test(value) ? { model: value } : undefined;
+    return readModelIdentifier(host, value);
   }
-  if (
-    !isRecord(value) ||
-    typeof value.model !== "string" ||
-    !modelIdentifierPattern.test(value.model)
-  ) {
+  const choice = isRecord(value)
+    ? readModelIdentifier(host, value.model)
+    : undefined;
+  if (!isRecord(value) || choice === undefined) {
     return undefined;
   }
-  const choice: ModelChoice = { model: value.model };
   const options: Record<string, unknown> = {};
   // The host moves every key it does not know on an agent into its options, over the agent's own options.
   const loose: Record<string, unknown> = {};
@@ -114,7 +139,10 @@ function readModelChoice(
         }
         break;
       default:
-        if (agentOnlyKeys.has(key)) {
+        if (
+          agentOnlyKeys.has(key) ||
+          host.agentOnlyKeys?.includes(key) === true
+        ) {
           skip(key, "configures the agent, not its model");
         } else {
           loose[key] = setting;
@@ -128,7 +156,14 @@ function readModelChoice(
   return choice;
 }
 
+function expectedModelShape(host: Host): string {
+  return host.variantSeparator === undefined
+    ? '"provider/model" or { "model": "provider/model", ... }'
+    : `"provider/model", "provider/model${host.variantSeparator}variant" or an object with such a "model"`;
+}
+
 function readModelChoices(
+  host: Host,
   value: unknown,
   location: string,
   notices: string[],
@@ -143,11 +178,11 @@ function readModelChoices(
   }
   for (const [ref, entry] of Object.entries(value)) {
     const choice = isNonEmptyName(ref)
-      ? readModelChoice(entry, `${location}.${ref}`, notices)
+      ? readModelChoice(host, entry, `${location}.${ref}`, notices)
       : undefined;
     if (choice === undefined) {
       notices.push(
-        `${location}.${ref} is not "provider/model" or { "model": "provider/model", ... }; skipped.`,
+        `${location}.${ref} is not ${expectedModelShape(host)}; skipped.`,
       );
       continue;
     }
@@ -198,7 +233,12 @@ export function parseModelsDocument(
   }
 
   const document = emptyModelsDocument();
-  document.defaults = readModelChoices(value.defaults, "defaults", notices);
+  document.defaults = readModelChoices(
+    host,
+    value.defaults,
+    "defaults",
+    notices,
+  );
 
   if (value.profiles !== undefined && !isRecord(value.profiles)) {
     notices.push("profiles is not an object of profiles; ignored.");
@@ -209,6 +249,7 @@ export function parseModelsDocument(
         continue;
       }
       document.profiles[name] = readModelChoices(
+        host,
         refs,
         `profiles.${name}`,
         notices,

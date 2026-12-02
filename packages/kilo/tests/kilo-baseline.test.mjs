@@ -105,12 +105,37 @@ test("the package bundles the private core and depends on the core's runtime dep
   }
 });
 
-test("the core typecheck against Kilo's types maps each host type to the version this package pins", async () => {
-  const config = new URL("../tsconfig.core.json", import.meta.url);
+test("the core's OpenCode 1 adapter typechecks against Kilo's plugin types and the @opentui versions this package pins", async () => {
+  const core = JSON.parse(
+    await readFile(new URL("../../core/package.json", import.meta.url), "utf8"),
+  );
+  for (const name of ["@kilocode/plugin", "@kilocode/sdk"]) {
+    assert.equal(
+      core.devDependencies[name],
+      manifest.devDependencies[name],
+      name,
+    );
+    // One copy for the whole workspace, so the core and this package see the same types.
+    assert.equal(
+      Object.keys(lock.packages).filter((entry) =>
+        entry.endsWith(`node_modules/${name}`),
+      ).length,
+      1,
+      name,
+    );
+  }
+  // The adapter is checked through this package's tsconfig.
+  const adapter = new URL("../../core/src/v1/tsconfig.json", import.meta.url);
+  assert.equal(
+    new URL(parse(await readFile(adapter, "utf8")).extends, adapter).href,
+    new URL("../tsconfig.json", import.meta.url).href,
+  );
+  assert.match(core.scripts.typecheck, /-p src\/v1\/tsconfig\.json/);
+  // The core installs the @opentui versions OpenCode bundles; these mappings
+  // put Kilo's in their place wherever the adapter or Kilo's types name them.
+  const config = new URL("../tsconfig.json", import.meta.url);
   const { paths } = parse(await readFile(config, "utf8")).compilerOptions;
   const pinned = {
-    "@opencode-ai/plugin": "@kilocode/plugin",
-    "@opencode-ai/plugin/tui": "@kilocode/plugin",
     "@opentui/core": "@opentui/core",
     "@opentui/keymap": "@opentui/keymap",
     "@opentui/keymap/extras": "@opentui/keymap",

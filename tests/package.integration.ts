@@ -31,11 +31,89 @@ async function manifestOf(directory: string): Promise<Manifest> {
 
 const core = await manifestOf(join(workspaceRoot, "packages/core"));
 
+/** Loads the installed entries the way a host on the OpenCode 1 plugin API does. */
+const v1Consumer = `assert.equal(typeof server.server, 'function');
+assert.equal(Object.hasOwn(server, 'tui'), false);
+assert.equal(typeof (await server.server({}, {})), 'object');
+assert.equal(tui.id, 'model-profiles');
+assert.equal(typeof tui.tui, 'function');
+assert.equal(Object.hasOwn(tui, 'server'), false);
+const commands = [];
+const api = {
+  state: {
+    provider: [],
+    path: { directory: process.cwd(), worktree: process.cwd() },
+  },
+  client: { config: { get: async () => ({ data: {} }) } },
+  keymap: { registerLayer: (layer) => { commands.push(...layer.commands); return () => {}; } },
+  event: { on: () => () => {} },
+  lifecycle: { onDispose: () => () => {} },
+  ui: { toast: () => {} },
+};
+await tui.tui(api, undefined, {});
+assert.deepEqual(commands.map((command) => command.slashName), ['model-config']);
+`;
+
+/** Loads the installed entries the way a host on the OpenCode 2 plugin API does. */
+const v2Consumer = `assert.deepEqual(Object.keys(server), ['id', 'setup']);
+assert.deepEqual(Object.keys(tui), ['id', 'setup']);
+assert.equal(tui.id, 'model-profiles');
+const registered = { transforms: [], hooks: [], methods: [] };
+const stopServer = await server.setup({
+  location: { directory: process.cwd(), project: { directory: process.cwd() } },
+  options: undefined,
+  model: { list: async () => [] },
+  agent: {
+    transform: async (transform) => { registered.transforms.push(transform); },
+    reload: async () => {},
+    list: async () => [],
+  },
+  session: { hook: async (name) => { registered.hooks.push(name); } },
+  event: {
+    subscribe: ({ signal }) => ({
+      async *[Symbol.asyncIterator]() {
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      },
+    }),
+  },
+  rpc: {
+    register: async (definition, handlers) => {
+      assert.equal(definition.id, 'model-profiles');
+      registered.methods.push(...Object.keys(handlers));
+      return { events: { emit: async () => {} } };
+    },
+  },
+});
+assert.equal(registered.transforms.length, 1);
+assert.deepEqual(registered.hooks, ['context', 'compaction', 'generate', 'title']);
+assert.deepEqual(registered.methods, ['view', 'select']);
+await stopServer();
+const commands = [];
+const stopTui = await tui.setup({
+  location: { directory: process.cwd() },
+  data: { location: { model: { list: () => [] } } },
+  client: {
+    rpc: (definition) => {
+      assert.equal(definition.id, 'model-profiles');
+      return { view: async () => ({}), select: async () => ({}), events: { on: () => () => {} } };
+    },
+  },
+  keymap: { layer: (factory) => { commands.push(...factory().commands); } },
+  ui: { toast: { show: () => {} }, dialog: {} },
+});
+assert.deepEqual(
+  commands.flatMap((command) => (command.slash === undefined ? [] : [command.slash.name])),
+  ['model-config'],
+);
+await stopTui();
+`;
+
 const hosts = [
   {
     workspace: "packages/opencode",
     label: "OpenCode",
-    plugin: "@opencode-ai/plugin",
+    plugin: "@opencode/plugin",
+    api: "v2",
     title: "OpenCode Model Profiles",
     builtins: [
       "build",
@@ -51,6 +129,7 @@ const hosts = [
     workspace: "packages/kilo",
     label: "Kilo",
     plugin: "@kilocode/plugin",
+    api: "v1",
     title: "Kilo Model Profiles",
     builtins: [
       "ask",
@@ -167,7 +246,9 @@ function importedPackages(text: string): string[] {
 for (const host of hosts) {
   test(
     `the packed ${host.label} plugin bundles the core, installs alone and exposes loadable server and TUI entries with declarations`,
-    { timeout: 180_000 },
+    // The install below is most of this: @opencode/plugin brings a large
+    // dependency tree, which a Windows runner takes minutes to write.
+    { timeout: 480_000 },
     async (t) => {
       const manifest = await manifestOf(join(workspaceRoot, host.workspace));
       const { name } = manifest;
@@ -207,7 +288,7 @@ for (const host of hosts) {
           `${host.plugin}@${pluginVersion}`,
           `@types/node@${nodeTypes}`,
         ],
-        { timeout: 120_000, signal: t.signal },
+        { timeout: 360_000, signal: t.signal },
       );
       await writeFile(
         join(root, "consumer.mjs"),
@@ -222,36 +303,39 @@ assert.equal(schema.$id, 'https://cdn.jsdelivr.net/npm/${name}/schema.json');
 assert.deepEqual(Object.keys(schema.properties.builtins.properties).sort(), ${JSON.stringify(host.builtins)});
 assert.equal(root, server, 'the root export is the server entry');
 assert.equal(server.id, 'model-profiles');
-assert.equal(typeof server.server, 'function');
-assert.equal(Object.hasOwn(server, 'tui'), false);
-assert.equal(typeof (await server.server({}, {})), 'object');
-assert.equal(tui.id, 'model-profiles');
-assert.equal(typeof tui.tui, 'function');
-assert.equal(Object.hasOwn(tui, 'server'), false);
-const commands = [];
-const api = {
-  state: {
-    provider: [],
-    path: { directory: process.cwd(), worktree: process.cwd() },
-  },
-  client: { config: { get: async () => ({ data: {} }) } },
-  keymap: { registerLayer: (layer) => { commands.push(...layer.commands); return () => {}; } },
-  event: { on: () => () => {} },
-  lifecycle: { onDispose: () => () => {} },
-  ui: { toast: () => {} },
-};
-await tui.tui(api, undefined, {});
-assert.deepEqual(commands.map((command) => command.slashName), ['model-config']);
-`,
+${host.api === "v2" ? v2Consumer : v1Consumer}`,
       );
       await execute(process.execPath, [join(root, "consumer.mjs")], {
         cwd: root,
         timeout: 60_000,
         signal: t.signal,
+        // The server entry reads models.jsonc and the saved pick; it finds
+        // neither here rather than reading this machine's.
+        env: {
+          ...process.env,
+          OPENCODE_CONFIG_DIR: join(root, "config"),
+          KILO_CONFIG_DIR: join(root, "config"),
+          XDG_CONFIG_HOME: join(root, "config"),
+          XDG_STATE_HOME: join(root, "state"),
+          XDG_DATA_HOME: join(root, "data"),
+          XDG_CACHE_HOME: join(root, "cache"),
+        },
       });
       await writeFile(
         join(root, "consumer.mts"),
-        `import type { PluginModule } from '${host.plugin}';
+        host.api === "v2"
+          ? `import type { Plugin } from '${host.plugin}';
+import type { Plugin as TuiPlugin } from '${host.plugin}/tui';
+import root from '${name}';
+import server from '${name}/server';
+import tui from '${name}/tui';
+const rootModule: Plugin.Plugin = root;
+const serverModule: Plugin.Plugin = server;
+const tuiModule: TuiPlugin.Definition = tui;
+const ids: string[] = [root.id, server.id, tui.id];
+console.log(rootModule.id, serverModule.id, tuiModule.id, ids);
+`
+          : `import type { PluginModule } from '${host.plugin}';
 import type { TuiPluginModule } from '${host.plugin}/tui';
 import root from '${name}';
 import server from '${name}/server';
@@ -305,14 +389,17 @@ console.log(rootModule.id, serverModule.id, tuiModule.id, ids);
         "the core is never installed",
       );
       // Only the host's own plugin types, installed above for the type check,
-      // come from @opencode-ai.
-      const installedPlugins = await manifestOf(
-        join(root, "node_modules", "@opencode-ai", "plugin"),
-      ).catch(() => undefined);
-      assert.equal(
-        installedPlugins !== undefined,
-        host.plugin === "@opencode-ai/plugin",
-      );
+      // are here: the package brings no host's along.
+      for (const plugin of [
+        "@opencode/plugin",
+        "@opencode-ai/plugin",
+        "@kilocode/plugin",
+      ]) {
+        const installedPlugin = await manifestOf(
+          join(root, "node_modules", ...plugin.split("/")),
+        ).catch(() => undefined);
+        assert.equal(installedPlugin !== undefined, plugin === host.plugin);
+      }
 
       // What the build bundled and what it left as imports.
       const packedFiles = await filesUnder(installedRoot);
@@ -357,8 +444,15 @@ console.log(rootModule.id, serverModule.id, tuiModule.id, ids);
       }
       // The core is inlined once, in a chunk both entries import, so the
       // server and TUI entries share its module state.
-      assert.ok(coreModules.has("../core/src/server.ts"));
-      assert.ok(coreModules.has("../core/src/tui.ts"));
+      assert.ok(coreModules.has(`../core/src/${host.api}/server.ts`));
+      assert.ok(coreModules.has(`../core/src/${host.api}/tui.ts`));
+      // Only the adapter for the host's own plugin API is in the bundle.
+      for (const source of coreModules.keys()) {
+        assert.match(
+          source,
+          new RegExp(String.raw`^\.\./core/src/(?:${host.api}/)?[^/]+$`),
+        );
+      }
       assert.equal(new Set(coreModules.values()).size, 1);
       const [chunk] = coreModules.values();
       for (const entry of ["dist/server.js", "dist/tui.js"]) {
