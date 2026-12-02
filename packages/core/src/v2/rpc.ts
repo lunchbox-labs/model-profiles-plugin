@@ -75,13 +75,13 @@ export function readModelConfigView(
 /**
  * What a pick did to the session it was made in. A session stores the model it runs on, so it follows a pick only
  * when the server switches it: `switched` names the model it now uses, `same` the one both selections give its
- * agent, `kept` the one it stays on (`chosen` when it was not the model the previous selection applied, so someone
- * picked it), and `failed` says why the switch did not happen.
+ * agent, `kept` the one it stays on because no profile gives its `agent` that model, and `failed` says why the
+ * switch did not happen.
  */
 export type SessionOutcome =
   | { switched: string }
   | { same: string }
-  | { kept: string; chosen: boolean }
+  | { kept: string; agent: string }
   | { failed: string };
 
 export function readSessionOutcome(value: unknown): SessionOutcome | undefined {
@@ -94,8 +94,8 @@ export function readSessionOutcome(value: unknown): SessionOutcome | undefined {
   if (typeof value.same === "string") {
     return { same: value.same };
   }
-  if (typeof value.kept === "string") {
-    return { kept: value.kept, chosen: value.chosen === true };
+  if (typeof value.kept === "string" && typeof value.agent === "string") {
+    return { kept: value.kept, agent: value.agent };
   }
   return typeof value.failed === "string"
     ? { failed: value.failed }
@@ -108,7 +108,10 @@ export interface SelectResult {
   error?: string;
   /** Why a pick that was saved is not applied yet, when the server could not rebuild its agents for it. */
   notApplied?: string;
-  /** What the pick did to the session it named; absent when it named none or the session's agent has no ref. */
+  /**
+   * What the pick did to the session it named; absent when it named none, the session's agent gets no model from a
+   * ref, or the server's profile variable decides the profile, so the pick changed nothing that is applied.
+   */
   session?: SessionOutcome;
 }
 

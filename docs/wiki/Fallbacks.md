@@ -10,13 +10,13 @@ Problems in the configuration never stop OpenCode. A missing or unparsable `mode
 
 A ref whose model OpenCode does not offer is left unapplied: the agent keeps the model it would have without the ref, its own `model` or else whatever OpenCode chooses for the session. A ref that names a variant its model does not offer still applies, with the model's default variant.
 
-The plugin checks refs against the models OpenCode lists, and checks again when that list or OpenCode's config changes, so a ref starts to apply when its provider connects and stops when the provider goes away, without a restart. While OpenCode lists no models at all, as before any provider has connected, nothing is known to be missing and every ref is applied.
+The plugin checks refs against the models OpenCode lists, and checks again when that list or OpenCode's config changes, so a ref starts to apply when its provider connects and stops when the provider goes away, without a restart. Its first check waits until OpenCode says it has started its plugins, admits a prompt or says its models changed, since OpenCode's own providers register after this plugin; refs apply unchecked until then. A provider OpenCode lists only after that check is reported as not connected until it is listed, and the problem then clears without a change to the ref. While OpenCode lists no models at all, as before any provider has connected, nothing is known to be missing and every ref is applied.
 
 If the plugin cannot follow OpenCode's changes any longer (its event subscription failed three times in a row), it says so as a problem of its own. Refs then stay as they were until `/model-config` is opened, which checks them and starts following changes again.
 
 The plugin applies refs after OpenCode has set up the config's agents. When something still changes the agents after it, usually another plugin that also sets agent models, or when OpenCode refuses to let it move behind that, it reports which agents may not get their refs; opening `/model-config` checks again.
 
-Right after OpenCode starts a project, the first prompt waits up to two seconds for the plugin's first check, so it runs on its agent's ref.
+Right after OpenCode starts a project, the first prompt waits up to two seconds for the plugin's first check. That cannot change the model of a prompt sent from the TUI, which stores the session's model before the prompt reaches the plugin. It makes sure the first request reads the checked agents and their ref settings, and that a client that stores no model for the session gets its agent's checked model.
 
 OpenCode 2 chooses each session's model itself, so the plugin does not move a prompt from one model to another. A session that was started on a ref's model keeps that model when `models.jsonc` changes the ref or its provider disconnects, and OpenCode reports the model as unavailable if it is. Only a pick in `/model-config` moves a session, and only the one it is made in; picking the current profile again in a session moves it to the edited ref's model (see [Profiles](Profiles#pick-a-profile)).
 

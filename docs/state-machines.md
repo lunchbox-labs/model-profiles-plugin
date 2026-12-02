@@ -37,7 +37,7 @@ stateDiagram-v2
 
 `createServerPlugin` in `packages/core/src/v2/server.ts` keeps `inputs` (models.jsonc, the saved selection and the profile variable, as last read), `available` (the models OpenCode last listed, with their variants) and `applied` (the report and each agent's ref settings from the last run of the transform).
 
-- Setup reads `inputs`, registers the session hooks and the RPC contract, starts the event watcher and registers the agent transform last. `applied` starts as "nothing applied" and stays so until OpenCode first builds its agents. `available` is not read during setup: OpenCode's own provider plugins register after it, so a list read there could miss the providers its config defines. It stays unknown until the first check.
+- Setup reads `inputs`, registers the session hooks and the RPC contract, starts the event watcher and registers the agent transform last. `applied` starts as "nothing applied" and stays so until OpenCode first builds its agents. `available` is not read during setup: OpenCode's own provider plugins register after it, so a list read there could miss the providers its config defines. It stays unknown until the first check with a trusted list (see [Activation](#activation)).
 - OpenCode runs the transform on every rebuild of its agents: its own config and agent-file reloads, and the plugin's `ctx.agent.reload()`. Each run takes `request.body.modelRef` off every agent, resolves the refs from `inputs`, sets `agent.model` for each ref whose model is in `available`, and replaces `applied`. The transform is synchronous and reads no file.
 - `available` is unknown before the first check and while OpenCode lists no models, and every ref is then applied. A list error keeps the previous `available` and is logged.
 - The transform runs after OpenCode's config, as [Transform placement](#transform-placement) arranges, so it sees an agent's own `model` next to its ref. A declared `modelRef` replaces the agent's own model; a `builtins` entry applies only to a built-in that has neither a `modelRef` nor a model of its own, which includes the title agent's model from `small_model`.
@@ -100,30 +100,35 @@ stateDiagram-v2
 
 ### Activation
 
-OpenCode activates a location's plugins in order and its own config and provider plugins after every external one, so when `setup` runs neither the config's agents nor its providers exist yet. `settled` records that this activation has ended; `whenSettled` and `whenChecked` are promises the RPC methods and the `prompt` hook wait on, resolved at the end of activation and after the first check that follows it.
+OpenCode activates a location's plugins in order and its own config and provider plugins after every external one, so when `setup` runs neither the config's agents nor its providers exist yet. Two flags record what the plugin knows about that activation. `settled` lets the RPC methods answer; `listTrusted` says OpenCode's model list holds its config's providers. `whenSettled` and `whenChecked` are promises the RPC methods and the `prompt` hook wait on, resolved when `settled` is set and after the first check with a trusted list (`checked`).
 
-- `settle` runs on a `plugin.updated` event for this location (OpenCode publishes it when activation ends), at the first `prompt` hook (OpenCode admits a prompt only after activation) and `activationGrace` (3 s) after setup when neither came. It starts a [refresh](#refresh).
-- A refresh pass that starts before `settled` reads `inputs` and verifies [placement](#transform-placement), but keeps the earlier model list and does not set `checked`, so nothing it saw is [announced](#problem-announcements): a list read then lacks the providers OpenCode's config defines. The first pass that starts after it lists the models, sets `checked` and resolves `whenChecked`.
-- `view` and `select` wait for `whenSettled` before their own pass, so an early `/model-config` answers from the list as it is once activation has ended.
-- The `prompt` session hook changes nothing. Until `checked` it settles and waits for `whenChecked`, at most `promptWait` (2 s), so the first prompt after a start runs on the agent its ref gave a model; after that it returns at once. It never throws.
+- `trustList` sets `listTrusted` and `settled`. It runs on a `plugin.updated` event for this location (OpenCode publishes it when activation ends: `packages/core/src/plugin.ts` publishes the plugin set after every activation, the first included), on a `model.updated` event for this location (OpenCode's providers changed, which its activation batches to the end), and at the first `prompt` hook (OpenCode admits a prompt only after activation). Each asks for a [refresh](#refresh).
+- `settle` runs `activationGrace` (3 s) after setup when nothing set `settled` sooner. It sets `settled` and asks for a refresh, but not `listTrusted`: a slow activation can still be registering providers when it runs out, so a list read then could report a provider as not connected that is only late.
+- A refresh pass that starts before `listTrusted` reads `inputs` and verifies [placement](#transform-placement), so the refs are placed behind the config, but keeps the earlier model list (unknown, so every ref applies) and does not set `checked`, so nothing it saw is [announced](#problem-announcements). The first pass that starts after it lists the models, sets `checked`, remembers what it applied for [the session a pick was made in](#the-session-a-pick-was-made-in) and resolves `whenChecked`.
+- `view` and `select` wait for `whenSettled` before their own pass. After the grace timer they answer from an unchecked list: the refs are placed, and no availability problem is reported until the list is trusted.
+- The `prompt` session hook changes nothing. Until `checked` it trusts the list (asking for a pass unless one was asked for already) and waits for `whenChecked`, at most `promptWait` (2 s); after that it returns at once. The wait cannot change the model of a prompt from the TUI, which commits the composer's model before the hook runs; it makes the first request read the checked agents and ref settings, and a session that stores no model run on its agent's checked ref. It never throws.
 - Disposing the plugin resolves both promises and clears the grace timer.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Activating: setup
     Activating --> Activating: untrusted pass, placement verified, nothing announced
-    Activating --> Settled: plugin.updated, first prompt or grace timer
-    Settled --> Checked: first pass after activation, models listed
+    Activating --> Settled: grace timer, RPC methods answer
+    Settled --> Settled: untrusted pass, placement verified, nothing announced
+    Activating --> Trusted: plugin.updated, model.updated or first prompt
+    Settled --> Trusted: plugin.updated, model.updated or first prompt
+    Trusted --> Checked: first pass after it, models listed, applied models remembered
     Activating --> [*]: plugin disposed, waiters released
     Settled --> [*]: plugin disposed, waiters released
+    Trusted --> [*]: plugin disposed, waiters released
     Checked --> [*]: plugin disposed
 ```
 
 ### Refresh
 
-`refresh` runs one check at a time. A pass re-reads `inputs` and `available` and, when their signature differs from the applied one, stores them and awaits `ctx.agent.reload()`, which makes OpenCode run the transform again. Before [activation](#activation) has ended it keeps the earlier model list. It then verifies the [transform's placement](#transform-placement), sets `checked` when activation had ended before the pass began, and [announces](#problem-announcements) what changed. `refreshing` holds the pass in flight and `refreshRequested` whether another was asked for meanwhile, so passes never overlap and any number of requests during one share a single further pass.
+`refresh` runs one check at a time. A pass re-reads `inputs` and `available` and, when their signature differs from the applied one, stores them and awaits `ctx.agent.reload()`, which makes OpenCode run the transform again. Until OpenCode's model list is trusted (see [Activation](#activation)) it keeps the earlier list. It then verifies the [transform's placement](#transform-placement), sets `checked` when the list was trusted before the pass began, and [announces](#problem-announcements) what changed. `refreshing` holds the pass in flight and `refreshRequested` whether another was asked for meanwhile, so passes never overlap and any number of requests during one share a single further pass.
 
-- Triggers: a `model.updated`, `config.updated`, `agent.updated` or `plugin.updated` event for this location, each new event subscription after a failure, the `view` RPC method (the TUI starting or opening `/model-config`), the `select` RPC method after it wrote the selection, a timer `startupCheckDelay` (500 ms) after setup, and the end of [activation](#activation). OpenCode publishes `plugin.updated` when the activation that ran `setup` has ended, which is when its config has registered; the timer covers a subscription that opened too late to see it.
+- Triggers: a `model.updated`, `config.updated`, `agent.updated` or `plugin.updated` event for this location, each new event subscription after a failure, the `view` RPC method (the TUI starting or opening `/model-config`), the `select` RPC method after it wrote the selection, a timer `startupCheckDelay` (500 ms) after setup, the grace timer and the first `prompt` hook (see [Activation](#activation)). OpenCode publishes `plugin.updated` when the activation that ran `setup` has ended, which is when its config has registered; the startup timer places the refs behind the config for a subscription that opened too late to see it, and the list is then trusted at the first prompt or `model.updated`.
 - An unchanged signature reloads nothing, so repeated events cost one read and one listing each and no rebuild. The plugin's own reloads and moves publish `agent.updated`, and the pass that follows finds nothing to do.
 - A read or reload error is logged, kept as `refreshProblem` and leaves the last inputs applied; the next trigger tries again. A pick saved during such a pass is answered with `notApplied`, so the TUI does not name the old profile as the one in use. A models file that cannot be parsed is not an error here: it is a loaded state with notices.
 - The RPC methods await the pass, so `applied` reflects the new inputs and the final placement before they answer.
@@ -149,7 +154,7 @@ stateDiagram-v2
 
 ### Event watcher
 
-`watchChanges` subscribes to OpenCode's `model.updated`, `config.updated`, `agent.updated` and `plugin.updated` events and calls `refresh` for each one that has no location or this plugin's location (directory and workspace): on a shared server the stream carries every open project's events. It starts before the transform is registered, so that the events OpenCode publishes at the end of activation are not missed. `watchStopped` records that it gave up.
+`watchChanges` subscribes to OpenCode's `model.updated`, `config.updated`, `agent.updated` and `plugin.updated` events and calls `refresh` for each one that has no location or this plugin's location (directory and workspace): on a shared server the stream carries every open project's events. `plugin.updated` and `model.updated` also trust OpenCode's model list (see [Activation](#activation)), and `plugin.updated` starts a new window of [moves](#transform-placement). It starts before the transform is registered, so that the events OpenCode publishes at the end of activation are not missed. `watchStopped` records that it gave up.
 
 - A stream that throws or ends is logged and, after `watchRetryDelay` (1 s), subscribed to again, followed by a refresh for whatever changed meanwhile. An event that arrives resets the failure count.
 - After `watchAttemptLimit` (3) failures in a row the loop exits and sets `watchStopped`, which adds a notice saying that refs may be out of date and that `/model-config` checks them. It is announced like any other problem.
@@ -173,7 +178,7 @@ stateDiagram-v2
 
 ### Problem announcements
 
-`announce` runs after every transform run, at the end of every refresh pass and when the watcher stops. It does nothing until a check has run after [activation](#activation) ended (`checked`): what the transform and the model list showed before says little about the config's agents and providers. `logged` and `told` hold the notice lists last written to the server's standard error and last emitted to the TUI as the RPC event `changed`; both start as the empty list, so a start without problems announces nothing.
+`announce` runs after every transform run, at the end of every refresh pass and when the watcher stops. It does nothing until a check has run with a trusted model list (`checked`, see [Activation](#activation)): what the transform and the model list showed before says little about the config's agents and providers. `logged` and `told` hold the notice lists last written to the server's standard error and last emitted to the TUI as the RPC event `changed`; both start as the empty list, so a start without problems announces nothing.
 
 - A notice list equal to `logged` is not logged again, and one equal to `told` is not emitted again, so replays of the transform with the same result are silent.
 - A failed emit leaves `told` as it was, so the next announcement sends the list again; the failure is logged once for the same list (`untold`). Until then the TUI still gets the problems from the `view` method whenever `/model-config` opens.
@@ -196,7 +201,7 @@ stateDiagram-v2
 `registerModelConfig` in `packages/core/src/v2/tui.ts` keeps `shownNotices`, the problems the user has been shown. A list of problems reaches the TUI four ways: the `view` read at setup, a `changed` event for this location, the `view` read when `/model-config` opens and the answer to a pick. Each replaces `shownNotices`. The first, second and fourth toast the problems the previous list did not have; the dialog lists them all itself. A problem that goes away and comes back is new again.
 
 - `listen` opens the subscription to `changed` at setup and reads it in a loop of its own (`listening`). An event for another location is ignored: the directory and the workspace both have to match, and an event without a location is for every location.
-- The stream ends when OpenCode's server restarts, and can fail. Either way the loop waits `subscribeRetryDelay` (1 s), reads the `view` to toast what the server reported while nothing was listening, and subscribes again. An event that arrives resets the failure count, and so does a stream that ends after it had been open `subscribeHealthyAfter` (a minute), so restarts spread over a long lifetime never stop the loop.
+- The stream ends when OpenCode's server restarts, and can fail. Either way the loop waits `subscribeRetryDelay` (1 s), reads the `view` to toast what the server reported while nothing was listening, and subscribes again. The subscription is OpenCode's global event stream (`packages/client/src/promise/client.ts`), which does not end when OpenCode unloads an idle location, so this loop never loads one again; the `view` call would, since plugin RPC routes resolve their location through OpenCode's location middleware. An event that arrives resets the failure count, and so does a stream that ends after it had been open `subscribeHealthyAfter` (a minute), so restarts spread over a long lifetime never stop the loop.
 - After `subscribeAttemptLimit` (3) failures in a row the loop ends. Opening `/model-config` resets the count and starts it again, and until then the dialog still shows the current problems.
 - A failed `view` read at setup shows nothing; `/model-config` reports the server as unreachable when asked.
 - The `view` read at setup also compares the profile variable in the TUI's own environment with the one the server reports. When the terminal has one the server does not apply, a warning toast says so once and how to set it for the server.
@@ -223,30 +228,29 @@ stateDiagram-v2
 
 OpenCode stores each session's model and uses it before the agent's, so a rebuilt agent alone does not change a session that already exists. The TUI sends the id of the session on screen with `select` (`ui.router.current()`; none on the home screen), unless the session holds a choice the user has not sent: when the prompt's selected model (`ui.model.current()`) differs from the one the TUI's copy of the session stores, the user picked a model or switched to an agent with another model since the last prompt, and the TUI applies that choice at the next submit. The pick then names no session, and its toast says the session was left alone.
 
-After the refresh, `followPick` in `packages/core/src/v2/server.ts` reads the session and compares its stored model with what the selection now applies to the session's agent. A stored model is profile-given (`profileGiven`) when this server applied it to the agent before (`history`: per agent the last `rememberedModels` (8) models, for at most `rememberedAgents` (256) agents, the agent given a model longest ago forgotten first), or when the agent's ref resolves to it in some profile or in the defaults of `models.jsonc` as it is now; a ref's variant the model does not offer counts as no variant, since that is how it was applied. The `default` variant counts as no variant, as it does in OpenCode. The answer's `session` field says what happened, and the TUI's toast repeats it:
+After the refresh, and unless the profile variable decides the profile (`report.environmentProfile`), so that the pick changed nothing that is applied, `followPick` in `packages/core/src/v2/server.ts` reads the session and compares its stored model with what the selection now applies to the session's agent. A stored model is profile-given (`profileGiven`) when this plugin's setup applied it to the agent in a check with a trusted list or a transform run after it (`history`: per agent the last `rememberedModels` (8) models, for at most `rememberedAgents` (256) agents, the agent given a model longest ago forgotten first; a run before that check may have run before the config's agents were added), or when the agent's ref resolves to it in some profile or in the defaults of `models.jsonc` as it is now; a ref's variant the model does not offer counts as no variant, since that is how it was applied. The `default` variant counts as no variant, as it does in OpenCode. The answer's `session` field says what happened, and the TUI's toast repeats it:
 
-- No session id, a session without a stored agent, or an agent with no ref and no remembered model: no `session` field, and nothing is switched.
+- No session id, the profile variable set, a session without a stored agent, or an agent the selection applies no model to (it has no ref, it keeps its own model over a `builtins` entry, or its ref's model is unavailable): no `session` field, and nothing is switched.
 - The session stores no model: it runs on its agent's, so it is `switched` (or `same`) without a call.
 - The stored model is what the selection applies: `same`.
 - The stored model is profile-given and the selection applies another: `ctx.session.switchModel`, then `switched`. This holds for the profile that was already current too, so the pick can be repeated in each session that should follow. OpenCode publishes the change, and the TUI's composer takes the session's stored model.
-- The stored model is profile-given but the selection applies none to the agent, such as a ref whose model is unavailable: `kept` without `chosen`.
-- The stored model is not profile-given: `kept` with `chosen`, since only a person or another tool put it there.
+- The stored model is not profile-given: `kept`, with the agent, and the toast says no profile gives that agent the model now. A person or another tool may have put it there, or a profile before this setup's `history` began.
 - Reading or switching the session throws: `failed` with the reason. The pick itself stays saved and applied.
 - A pick that is `notApplied` moves nothing, and neither does one made after the plugin was disposed.
 
-`history` lives only in the server process, so after a restart a model that neither the current `models.jsonc` nor a later pick has given the agent reads as a hand choice. The TUI cannot read which agent the prompt has selected, so a switch to another agent with the same model goes unnoticed; the next submit then commits that agent and its model.
+`history` lives only as long as the plugin's setup. OpenCode runs `setup` again when its server restarts, when it loads the location again after unloading it (`packages/core/src/location-activity.ts`: after 60 minutes without session activity by default, `experimental.location_idle_timeout`, unless an open terminal or client socket retains it), and when the plugins ahead of this one or its options change. After that, a model that neither the current `models.jsonc` nor a later check has given the agent reads as not profile-given. The TUI cannot read which agent the prompt has selected, so a switch with Tab to another agent with the same model goes unnoticed and the session is moved for the agent it last ran; the TUI pinned the model it showed for the new agent when it switched (`packages/tui/src/context/local.tsx`), so the next submit commits that agent and that model, undoing the move.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Unsent: pick made in a session
     Unsent --> [*]: prompt's model differs from the session's, no session sent, toast says it was left alone
     Unsent --> Comparing: no unsent choice, session id sent
-    Comparing --> [*]: agent without a ref or remembered model, no answer
+    Comparing --> [*]: profile variable set, no answer
+    Comparing --> [*]: selection applies no model to the agent, no answer
     Comparing --> [*]: session stores no model, switched or same
     Comparing --> [*]: stored model is the selection's, same
     Comparing --> Switching: stored model is profile-given, selection applies another
-    Comparing --> [*]: profile-given but nothing applied to the agent, kept
-    Comparing --> [*]: stored model is a hand choice, kept and chosen
+    Comparing --> [*]: stored model not profile-given, kept with the agent
     Comparing --> [*]: session cannot be read, failed
     Switching --> [*]: switched
     Switching --> [*]: OpenCode refuses, failed

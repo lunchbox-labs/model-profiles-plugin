@@ -84,7 +84,7 @@ function pickLine(using: string, session: SessionOutcome | undefined): string {
     return `${using}. This session stays on ${session.same}.`;
   }
   if ("kept" in session) {
-    return `${using} for new sessions; this session keeps ${session.kept}${session.chosen ? ", which you chose" : ""}.`;
+    return `${using} for new sessions; this session keeps ${session.kept}, which no profile gives ${session.agent} now.`;
   }
   return `${using} for new sessions; this session could not be switched (${session.failed}).`;
 }

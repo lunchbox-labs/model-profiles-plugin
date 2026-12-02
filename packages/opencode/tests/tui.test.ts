@@ -882,13 +882,8 @@ test("a pick made in a session names it, and the toast says what the pick did to
       "success",
     ],
     [
-      { kept: "openai/gpt-6#high", chosen: true },
-      "Using home for new sessions; this session keeps openai/gpt-6#high, which you chose.",
-      "success",
-    ],
-    [
-      { kept: "openai/gpt-6", chosen: false },
-      "Using home for new sessions; this session keeps openai/gpt-6.",
+      { kept: "openai/gpt-6#high", agent: "build" },
+      "Using home for new sessions; this session keeps openai/gpt-6#high, which no profile gives build now.",
       "success",
     ],
     [
@@ -898,6 +893,11 @@ test("a pick made in a session names it, and the toast says what the pick did to
     ],
     // An answer about the session the TUI cannot read is not guessed at.
     [{ moved: true }, "Using home for new sessions and subagents.", "success"],
+    [
+      { kept: "openai/gpt-6" },
+      "Using home for new sessions and subagents.",
+      "success",
+    ],
   ];
   for (const [index, [session, message, variant]] of answers.entries()) {
     tui.select = async () => ({
@@ -935,14 +935,25 @@ test("a session with a model choice not sent yet is left to it, and the toast sa
   );
   assert.deepEqual(tui.calls.at(-1)?.input, { profile: "home" });
 
+  // A variant picked by hand is a choice too.
+  tui.selected = {
+    providerID: "anthropic",
+    modelID: "claude-opus",
+    variant: "high",
+  };
+  tui.press("model-profiles.config");
+  (await dialog(2)).choose("profile:home");
+  await toast(2);
+  assert.deepEqual(tui.calls.at(-1)?.input, { profile: "home" });
+
   // The prompt's model is the session's own, and "default" is no variant, as OpenCode has it.
   tui.selected = { providerID: "anthropic", modelID: "claude-opus" };
   tui.sessions.set("ses_1", {
     model: { providerID: "anthropic", id: "claude-opus", variant: "default" },
   });
   tui.press("model-profiles.config");
-  (await dialog(2)).choose("profile:home");
-  await toast(2);
+  (await dialog(3)).choose("profile:home");
+  await toast(3);
   assert.deepEqual(tui.calls.at(-1)?.input, {
     profile: "home",
     sessionID: "ses_1",

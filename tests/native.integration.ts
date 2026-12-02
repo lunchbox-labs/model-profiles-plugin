@@ -572,7 +572,7 @@ test(
     });
     assert.equal(back.view.report.profile, "alt");
     if (chosen !== undefined) {
-      assert.deepEqual(back.session, { kept: gamma, chosen: true });
+      assert.deepEqual(back.session, { kept: gamma, agent: "review" });
       assert.equal(await sessionModel(chosen.id), gamma);
     }
     // The session that followed is not the one the second pick named, so it stays where the first one put it.

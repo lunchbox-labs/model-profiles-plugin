@@ -628,36 +628,38 @@ test("a model list read before activation ended is not used, so a provider OpenC
   assert.notEqual(fake.modelLists, 0);
 });
 
-test("without word from OpenCode, activation is taken to have ended after a while", async (t) => {
-  const { fake, view } = await start(t, {
+test("without word from OpenCode, /model-config is answered after a while, but OpenCode's model list does not count yet", async (t) => {
+  const { fake, view, warnings } = await start(t, {
     settle: false,
     announced: false,
     activationGrace: 5,
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
   });
   const answered = await view();
-  assert.equal(answered.report.profile, "work");
-  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
-  assert.ok(fake.modelLists > 0);
+  // The refs are placed behind the config unchecked: a slow activation may still be registering providers.
+  assert.equal(answered.report.profile, "home");
+  assert.deepEqual(answered.report.notices, []);
+  assert.equal(fake.agentModel("build"), "local/qwen");
+  assert.equal(fake.modelLists, 0);
+  assert.deepEqual(fake.emitted, []);
+  assert.deepEqual(warnings(), []);
 });
 
-test("providers that register after the grace timer are checked again when OpenCode says its models changed", async (t) => {
+test("providers that register after the grace timer are checked once OpenCode says its models changed", async (t) => {
   const { fake, view } = await start(t, {
     settle: false,
     announced: false,
     activationGrace: 1,
+    startupCheckDelay: 1,
     environment: { OPENCODE_MODEL_PROFILE: "home" },
-    // A slow start: the grace timer runs out before OpenCode's config provider has registered.
+    // A slow start: OpenCode's config provider has not registered when the grace timer runs out.
     offered,
   });
-  await eventually(
-    () => fake.emitted.length > 0,
-    "the check after the grace timer announced nothing",
-  );
-  assert.equal(fake.agentModel("build"), undefined);
-  assert.match(
-    JSON.stringify(fake.emitted[0].data),
-    /local\/qwen, but provider \\"local\\" is not connected/,
-  );
+  assert.deepEqual((await view()).report.notices, []);
+  await pause();
+  // Nothing is said about a provider that may still be on its way.
+  assert.equal(fake.modelLists, 0);
+  assert.equal(fake.emitted.length, 0);
 
   // OpenCode publishes model.updated when a provider registers, without a pick or /model-config.
   fake.models = [...offered, model("local/qwen")];
@@ -666,11 +668,113 @@ test("providers that register after the grace timer are checked again when OpenC
     location: { directory: fake.directory },
   });
   await eventually(
-    () => fake.agentModel("build") === "local/qwen",
-    "the ref was not applied once its provider registered",
+    () => fake.modelLists > 0,
+    "the models were not read once OpenCode said they changed",
   );
-  assert.deepEqual(fake.emitted.at(-1)?.data, { notices: [] });
+  await pause();
+  assert.equal(fake.agentModel("build"), "local/qwen");
+  assert.equal(fake.emitted.length, 0);
   assert.deepEqual((await view()).report.notices, []);
+
+  // From then on, a provider that goes missing is reported.
+  fake.models = offered;
+  fake.stream.push({
+    type: "model.updated",
+    location: { directory: fake.directory },
+  });
+  await eventually(
+    () => fake.emitted.length > 0,
+    "the missing provider was not reported",
+  );
+  assert.match(
+    JSON.stringify(fake.emitted[0].data),
+    /local\/qwen, but provider \\"local\\" is not connected/,
+  );
+  assert.equal(fake.agentModel("build"), undefined);
+});
+
+test("a prompt is word enough that activation ended, without the grace timer", async (t) => {
+  const { fake } = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 60_000,
+  });
+  // The TUI asks before anything said activation ended, so the answer waits.
+  let answered = false;
+  const early = fake.handlers.view({}).then((answer) => {
+    answered = true;
+    return answer as ModelConfigView;
+  });
+  await pause();
+  assert.equal(answered, false);
+  await fake.prompt();
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+  assert.notEqual(fake.modelLists, 0);
+  assert.equal((await early).report.profile, "work");
+});
+
+test("a check before OpenCode said activation ended places refs, and the first prompt still waits for one that reads the models", async (t) => {
+  const { fake } = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 60_000,
+    startupCheckDelay: 1,
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+  });
+  await eventually(
+    () => fake.agentModel("build") === "local/qwen",
+    "the startup check did not place the refs",
+  );
+  assert.equal(fake.modelLists, 0);
+  assert.deepEqual(fake.emitted, []);
+
+  // OpenCode does not offer the profile's model, which only a check that reads its models finds.
+  await fake.prompt();
+  assert.notEqual(fake.modelLists, 0);
+  assert.equal(fake.agentModel("build"), undefined);
+  await eventually(
+    () => fake.emitted.length > 0,
+    "the check the prompt waited for announced nothing",
+  );
+});
+
+test("a disposed plugin releases the answers and prompts that wait for its first check", async (t) => {
+  const waiting = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 60_000,
+  });
+  let answered = false;
+  const early = waiting.fake.handlers.view({}).then(() => {
+    answered = true;
+  });
+  await pause();
+  assert.equal(answered, false);
+  await waiting.stop();
+  await eventually(() => answered, "the answer still waits");
+  await early;
+
+  const prompting = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 60_000,
+    promptWait: 60_000,
+  });
+  // OpenCode holds up the check the prompt waits for.
+  let release = (): void => undefined;
+  prompting.fake.listGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let prompted = false;
+  const prompt = prompting.fake.prompt().then(() => {
+    prompted = true;
+  });
+  await pause();
+  assert.equal(prompted, false);
+  await prompting.stop();
+  await eventually(() => prompted, "the prompt still waits");
+  await prompt;
+  release();
 });
 
 test("the first prompt after a start waits for the check that follows activation", async (t) => {
@@ -1140,7 +1244,7 @@ test("a session on a model another profile or the defaults give its agent's ref 
   assert.equal(fake.switches.length, 2);
 });
 
-test("a pick leaves a session on a model someone chose, and one whose agent the pick gives no model", async (t) => {
+test("a pick leaves a session on a model no profile gives its agent, and says nothing of one whose agent it gives no model", async (t) => {
   const { fake, select } = await start(t);
   const chosen = { providerID: "openai", id: "gpt-6", variant: "low" };
   const haiku = { providerID: "anthropic", id: "claude-haiku" };
@@ -1158,12 +1262,12 @@ test("a pick leaves a session on a model someone chose, and one whose agent the 
   fake.sessions.set("ses_unknown", {});
 
   const kept = await select({ profile: null, sessionID: "ses_chosen" });
-  assert.deepEqual(kept.session, { kept: "openai/gpt-6#low", chosen: true });
+  assert.deepEqual(kept.session, { kept: "openai/gpt-6#low", agent: "build" });
   assert.deepEqual(fake.sessions.get("ses_chosen")?.model, chosen);
   const other = await select({ profile: null, sessionID: "ses_other_ref" });
   assert.deepEqual(other.session, {
     kept: "anthropic/claude-haiku",
-    chosen: true,
+    agent: "build",
   });
 
   // An agent without a ref, and a session OpenCode stored no agent for, are not this plugin's to move.
@@ -1172,16 +1276,13 @@ test("a pick leaves a session on a model someone chose, and one whose agent the 
   const unknown = await select({ profile: null, sessionID: "ses_unknown" });
   assert.equal(unknown.session, undefined);
 
-  // "home" asks for a model OpenCode does not offer, so build gets none and the sessions stay where they were:
-  // the one a profile put there, and the one someone chose.
+  // "home" asks for a model OpenCode does not offer, so build gets none and the sessions stay where they were,
+  // with nothing to say about them.
   await select({ profile: "work" });
   const unavailable = await select({ profile: "home", sessionID: "ses_build" });
-  assert.deepEqual(unavailable.session, {
-    kept: "anthropic/claude-opus",
-    chosen: false,
-  });
+  assert.equal(Object.hasOwn(unavailable, "session"), false);
   const still = await select({ profile: "home", sessionID: "ses_chosen" });
-  assert.deepEqual(still.session, { kept: "openai/gpt-6#low", chosen: true });
+  assert.equal(Object.hasOwn(still, "session"), false);
   assert.deepEqual(fake.switches, []);
 
   // Coming back from it, the session is still on a model a profile gave it, so it follows.
@@ -1222,14 +1323,74 @@ test("the models remembered for an agent are bounded, and so are the agents", as
     model: { providerID: "fixture", id: `m${rememberedModels}` },
   });
   const oldest = await select({ profile: null, sessionID: "ses_oldest" });
-  assert.deepEqual(oldest.session, { kept: "fixture/m0", chosen: true });
+  assert.deepEqual(oldest.session, { kept: "fixture/m0", agent: last });
   const newer = await select({ profile: null, sessionID: "ses_newer" });
   assert.deepEqual(newer.session, { switched: "fixture/latest" });
   const first = await select({ profile: null, sessionID: "ses_first_agent" });
   assert.deepEqual(first.session, {
     kept: `fixture/m${rememberedModels}`,
-    chosen: true,
+    agent: "a0",
   });
+});
+
+test("a pick says nothing of a session whose built-in keeps its own model, and the model a builtins entry gave it before the config was added is not remembered", async (t) => {
+  const { fake, select, view } = await start(t, {
+    models: models.replace(
+      '"builtins": { "title": "support", "explore": "support" }',
+      '"builtins": { "title": "support", "explore": "support", "build": "support" }',
+    ),
+    agents: [
+      agent("build", { model: "openai/gpt-6" }),
+      agent("plan", { modelRef: "reasoning" }),
+      agent("title"),
+      agent("explore"),
+    ],
+    activate: false,
+  });
+  // A build before OpenCode adds its config: build has no model of its own yet, so its builtins entry applies.
+  assert.equal(fake.agentModel("build"), "anthropic/claude-haiku");
+  fake.activate();
+  await view();
+  assert.equal(fake.agentModel("build"), "openai/gpt-6");
+
+  const own = { providerID: "openai", id: "gpt-6" };
+  fake.sessions.set("ses_own", { agent: "build", model: own });
+  const kept = await select({ profile: null, sessionID: "ses_own" });
+  assert.equal(Object.hasOwn(kept, "session"), false);
+  assert.deepEqual(fake.sessions.get("ses_own")?.model, own);
+
+  // Once build has a ref, a session on the model the early build gave it is not on a model a profile gave it.
+  fake.agents[0] = agent("build", { modelRef: "coding" });
+  fake.agentsChanged();
+  // "Defaults only" is the pick saved above.
+  await eventually(
+    () => fake.agentModel("build") === "openai/gpt-6-luna",
+    "build did not get its ref's model",
+  );
+  const haiku = { providerID: "anthropic", id: "claude-haiku" };
+  fake.sessions.set("ses_early", { agent: "build", model: haiku });
+  const early = await select({ profile: "work", sessionID: "ses_early" });
+  assert.deepEqual(early.session, {
+    kept: "anthropic/claude-haiku",
+    agent: "build",
+  });
+  assert.deepEqual(fake.switches, []);
+});
+
+test("while the profile variable decides the profile, a pick moves no session", async (t) => {
+  const { fake, select } = await start(t, {
+    environment: { OPENCODE_MODEL_PROFILE: "work" },
+    offered: [...offered, model("local/qwen")],
+  });
+  // The session is on the model "home" gives build, so a pick would otherwise move it.
+  const qwen = { providerID: "local", id: "qwen" };
+  fake.sessions.set("ses_build", { agent: "build", model: qwen });
+  const result = await select({ profile: "home", sessionID: "ses_build" });
+  assert.equal(result.view.report.environmentProfile, "work");
+  assert.equal(result.view.report.profile, "work");
+  assert.equal(Object.hasOwn(result, "session"), false);
+  assert.deepEqual(fake.sessions.get("ses_build")?.model, qwen);
+  assert.deepEqual(fake.switches, []);
 });
 
 test("a session that cannot be read or switched is answered with the reason, and the pick still applies", async (t) => {

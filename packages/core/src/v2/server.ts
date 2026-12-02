@@ -53,16 +53,17 @@ export interface ServerRuntime {
   /** How long to wait before subscribing to the host's events again after the stream fails or ends. */
   watchRetryDelay: number;
   /**
-   * How long after setup the first check runs when no event asked for one sooner, in milliseconds; 500 by default.
-   * The host's events announce the end of activation, but a subscription that opens late misses them.
+   * How long after setup a check places the refs when no event asked for one sooner, in milliseconds; 500 by
+   * default. The host's events announce the end of activation, but a subscription that opens late misses them.
    */
   startupCheckDelay?: number;
   /**
-   * How long after setup the host's activation is taken to have ended when nothing said so, in milliseconds; 3000 by
-   * default. Until it has ended, the host's own plugins may not have registered their providers and agents.
+   * How long after setup the RPC methods answer when nothing said the host's activation ended, in milliseconds; 3000
+   * by default. The host's model list does not count until the host says it ended, admits a prompt or says its models
+   * changed: until then its own plugins may not have registered their providers and agents.
    */
   activationGrace?: number;
-  /** How long a prompt waits for the first check after activation, in milliseconds; 2000 by default. */
+  /** How long a prompt waits for the first check with a model list that counts, in milliseconds; 2000 by default. */
   promptWait?: number;
   /** The clock the limit on moves is counted with. */
   now?: () => number;
@@ -573,15 +574,22 @@ export function createServerPlugin(
     let watchStopped = false;
     let disposed = false;
     /**
-     * False until a check has run after the host's activation ended: what the transform and the model list showed
-     * before says little about the config's agents and providers, so no problem is announced from it.
+     * False until a check has run with a model list that counts: what the transform and the model list showed before
+     * says little about the config's agents and providers, so no problem is announced from it, and the models the
+     * transform applied are not remembered.
      */
     let checked = false;
     /**
-     * Set once the host is known to have finished activating its plugins: it said so, it admitted a prompt, or the
-     * grace period ran out. Its own plugins register their providers and agents after this plugin's setup.
+     * Set once the RPC methods stop waiting for the host's activation: its model list became trusted, or the grace
+     * period ran out. Its own plugins register their providers and agents after this setup.
      */
     let settled = false;
+    /**
+     * Set once the host's model list holds its config's providers: it said activation ended (`plugin.updated`),
+     * admitted a prompt, which it does only after activation, or said its models changed. The grace period alone
+     * does not set it, since a slow activation can still be registering providers when it runs out.
+     */
+    let listTrusted = false;
     const waiting = { settled: () => undefined, checked: () => undefined };
     const whenSettled = new Promise<void>((resolve) => {
       waiting.settled = () => {
@@ -593,7 +601,10 @@ export function createServerPlugin(
         resolve();
       };
     });
-    /** The models each agent got from a ref since setup, as `choiceKey` writes them, oldest first. */
+    /**
+     * The models each agent got from a ref since the first check of this setup, as `choiceKey` writes them, oldest
+     * first. The host runs setup again when it loads the location again, so this lasts only as long as the location.
+     */
     const history = new Map<string, string[]>();
     const remember = (models: ReadonlyMap<string, ModelChoice>): void => {
       for (const [agent, model] of models) {
@@ -698,7 +709,9 @@ export function createServerPlugin(
         }
         try {
           applied = applyRefs(host, editor, inputs, available);
-          remember(applied.models);
+          if (checked) {
+            remember(applied.models);
+          }
         } catch (error) {
           applied = nothingApplied(inputs, [
             `Model refs were not applied (${errorText(error)}); agents keep ${host.name}'s models.`,
@@ -821,7 +834,7 @@ export function createServerPlugin(
         try {
           while (refreshRequested && !disposed) {
             refreshRequested = false;
-            const trusted = settled;
+            const trusted = listTrusted;
             try {
               await refreshOnce(trusted);
               refreshProblem = undefined;
@@ -832,8 +845,10 @@ export function createServerPlugin(
               );
             }
             await verifyPlacement();
-            if (trusted) {
+            if (trusted && !checked) {
               checked = true;
+              // What this check applied; a pass before it may have run before the config's agents were added.
+              remember(applied.models);
               waiting.checked();
             }
             await announce();
@@ -848,7 +863,7 @@ export function createServerPlugin(
     const refreshInBackground = (): void => {
       refresh().catch(() => undefined);
     };
-    /** The host's activation has ended: from here on its model list counts, and the first check that does runs. */
+    /** Lets the RPC methods answer; a check runs, but the model list counts only once it is trusted. */
     const settle = (): void => {
       if (settled || disposed) {
         return;
@@ -856,6 +871,18 @@ export function createServerPlugin(
       settled = true;
       waiting.settled();
       refreshInBackground();
+    };
+    /**
+     * The host's model list now holds its config's providers. Lets the RPC methods answer too. The caller asks for
+     * the check that reads the list.
+     */
+    const trustList = (): void => {
+      if (listTrusted || disposed) {
+        return;
+      }
+      listTrusted = true;
+      settled = true;
+      waiting.settled();
     };
 
     const view = (): ModelConfigView => ({
@@ -870,10 +897,10 @@ export function createServerPlugin(
     });
 
     /**
-     * Whether a profile put a session on its model: this server applied that model to the agent since it started,
-     * or the agent's ref resolves to it in some profile or in the defaults of models.jsonc as it is now. The second
-     * covers what was applied before the server started. A ref's variant the model does not offer is left off when
-     * the ref is applied, so the model without a variant counts for it too.
+     * Whether a profile put a session on its model: this setup applied that model to the agent, or the agent's ref
+     * resolves to it in some profile or in the defaults of models.jsonc as it is now. The second covers what was
+     * applied before this setup ran. A ref's variant the model does not offer is left off when the ref is applied,
+     * so the model without a variant counts for it too.
      */
     const profileGiven = (agent: string, stored: ModelChoice): boolean => {
       if (history.get(agent)?.includes(choiceKey(stored)) === true) {
@@ -905,8 +932,8 @@ export function createServerPlugin(
 
     /**
      * Moves the session a pick was made in onto the model the selection gives its agent, when a profile put the
-     * session on the model it has. A session on any other model was put there by hand and keeps it. Answers what
-     * happened, or nothing when the session's agent has no ref to follow.
+     * session on the model it has. A session on any other model keeps it. Answers what happened, or nothing when the
+     * selection gives the session's agent no model.
      */
     const followPick = async (
       sessionID: string,
@@ -915,29 +942,24 @@ export function createServerPlugin(
       try {
         const session = await context.session.get({ sessionID });
         const { agent, model: stored } = session;
-        if (
-          agent === undefined ||
-          !(applied.refs.has(agent) || history.has(agent))
-        ) {
+        // An agent on its own model, or whose ref is not applied, is not moved by a pick.
+        const next =
+          agent === undefined ? undefined : applied.models.get(agent);
+        if (agent === undefined || next === undefined) {
           return undefined;
         }
-        const next = applied.models.get(agent);
         if (stored === undefined) {
           // A session without a model of its own runs on its agent's.
-          if (next === undefined) {
-            return undefined;
-          }
           const previous = before.get(agent);
           return previous !== undefined && sameChoice(previous, next)
             ? { same: choiceLabel(next) }
             : { switched: choiceLabel(next) };
         }
-        if (next !== undefined && sameChoice(stored, next)) {
+        if (sameChoice(stored, next)) {
           return { same: choiceLabel(next) };
         }
-        const given = profileGiven(agent, stored);
-        if (next === undefined || !given) {
-          return { kept: choiceLabel(stored), chosen: !given };
+        if (!profileGiven(agent, stored)) {
+          return { kept: choiceLabel(stored), agent };
         }
         await context.session.switchModel({
           sessionID,
@@ -992,7 +1014,12 @@ export function createServerPlugin(
                 // A changed plugin set registers the host's transforms again, behind this one. The host publishes
                 // this when the activation that changed the set has ended.
                 moves = [];
-                settle();
+              }
+              if (
+                event.type === "plugin.updated" ||
+                event.type === "model.updated"
+              ) {
+                trustList();
               }
               refreshInBackground();
             }
@@ -1056,8 +1083,11 @@ export function createServerPlugin(
           return { view: view(), notApplied: refreshProblem };
         }
         const sessionID = readSelectSession(input);
+        // While the profile variable decides the profile, the pick changed nothing that is applied.
         const session =
-          sessionID === undefined || disposed
+          sessionID === undefined ||
+          disposed ||
+          applied.report.environmentProfile !== undefined
             ? undefined
             : await followPick(sessionID, before);
         return {
@@ -1068,12 +1098,17 @@ export function createServerPlugin(
     });
     report.toTui = (notices) => rpc.events.emit("changed", { notices });
     // The host admits a prompt only once activation has ended, which is when its config has registered behind this
-    // plugin. The first prompt after a start waits for the check that follows, so it runs on its agent's ref.
+    // plugin. The first prompt after a start waits for the check that follows, so its request reads the agents that
+    // check placed.
     await context.session.hook("prompt", async () => {
       if (checked || disposed) {
         return;
       }
-      settle();
+      if (!listTrusted) {
+        // Every other way to trust the list asks for its check itself.
+        trustList();
+        refreshInBackground();
+      }
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, runtime.promptWait ?? 2_000);
         whenChecked
@@ -1122,12 +1157,13 @@ export function createServerPlugin(
     registered += 1;
     active = registered;
     registration = await context.agent.transform(transformFor(active));
-    // A subscription that opened too late for those events still gets its first check.
+    // A subscription that opened too late for those events still gets the refs placed behind the config. Their models
+    // are checked against the host's list once it admits a prompt or says its models changed.
     const startupCheck = setTimeout(
       refreshInBackground,
       runtime.startupCheckDelay ?? 500,
     );
-    // Without word from the host, its activation is taken to have ended after a while.
+    // Without word from the host, the RPC methods answer after a while, but its model list does not count yet.
     const grace = setTimeout(settle, runtime.activationGrace ?? 3_000);
 
     return () => {
