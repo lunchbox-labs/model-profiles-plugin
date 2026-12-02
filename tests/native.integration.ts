@@ -400,14 +400,43 @@ test(
       return value;
     }
 
+    // OpenCode answers requests while it is still activating a location's plugins, and its providers register
+    // last. The plugin's `view` answers once activation has ended, so it is awaited before anything is read. When it
+    // never answers, the failure shows what OpenCode says about its plugins and what the server printed.
+    const viewPath = "/api/rpc/model-profiles/view";
+    async function awaitView(directory: string): Promise<string> {
+      let answer = await send(viewPath, { body: { input: {} } }, directory);
+      for (let attempt = 0; attempt < 300 && !answer.ok; attempt += 1) {
+        t.signal.throwIfAborted();
+        await delay(100);
+        answer = await send(viewPath, { body: { input: {} } }, directory);
+      }
+      if (!answer.ok) {
+        assert.fail(
+          `The plugin's RPC never answered in ${directory}: ${answer.text}\nOpenCode's plugins: ${await pluginState()}\nServer output:\n${logs}`,
+        );
+      }
+      return answer.text;
+    }
+    await awaitView(probe);
+
     // A ref is applied only to a model OpenCode offers, and every ref applies while it offers none. So the refs
     // name models this host lists when it lists any, and made-up ones when it does not.
-    const listed = (
-      (await api("/api/model", {}, probe)) as Listed<{
-        providerID: string;
-        id: string;
-      }>
-    ).data.map((entry) => `${entry.providerID}/${entry.id}`);
+    const listModels = async (): Promise<string[]> =>
+      (
+        (await api("/api/model", {}, probe)) as Listed<{
+          providerID: string;
+          id: string;
+        }>
+      ).data.map((entry) => `${entry.providerID}/${entry.id}`);
+    // A provider that loads its models late can still be on its way, so an empty list counts only once it has stayed
+    // empty for a while.
+    let listed = await listModels();
+    for (let attempt = 0; attempt < 25 && listed.length === 0; attempt += 1) {
+      t.signal.throwIfAborted();
+      await delay(200);
+      listed = await listModels();
+    }
     t.diagnostic(`OpenCode lists ${listed.length} models`);
     assert.ok(
       listed.length !== 1,
@@ -454,22 +483,10 @@ test(
       );
     }
 
-    // Both parts load from one `plugins` entry; the RPC contract is the server part's. OpenCode answers requests
-    // while it is still activating a location's plugins, so the plugin's RPC is awaited. When it never appears, the
-    // failure shows what OpenCode says about its plugins and what the server printed.
-    const viewPath = "/api/rpc/model-profiles/view";
-    let answer = await send(viewPath, { body: { input: {} } });
-    for (let attempt = 0; attempt < 300 && !answer.ok; attempt += 1) {
-      t.signal.throwIfAborted();
-      await delay(100);
-      answer = await send(viewPath, { body: { input: {} } });
-    }
-    if (!answer.ok) {
-      assert.fail(
-        `The plugin's RPC never answered: ${answer.text}\nOpenCode's plugins: ${await pluginState()}\nServer output:\n${logs}`,
-      );
-    }
-    const loaded = (JSON.parse(answer.text) as { output: NativeView }).output;
+    // Both parts load from one `plugins` entry; the RPC contract is the server part's.
+    const loaded = (
+      JSON.parse(await awaitView(project)) as { output: NativeView }
+    ).output;
     assert.equal(loaded.report.configFile, modelsPath);
     assert.deepEqual(loaded.report.notices, [], logs);
     assert.equal(loaded.report.profile, null);

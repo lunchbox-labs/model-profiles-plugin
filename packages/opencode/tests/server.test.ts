@@ -640,6 +640,39 @@ test("without word from OpenCode, activation is taken to have ended after a whil
   assert.ok(fake.modelLists > 0);
 });
 
+test("providers that register after the grace timer are checked again when OpenCode says its models changed", async (t) => {
+  const { fake, view } = await start(t, {
+    settle: false,
+    announced: false,
+    activationGrace: 1,
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+    // A slow start: the grace timer runs out before OpenCode's config provider has registered.
+    offered,
+  });
+  await eventually(
+    () => fake.emitted.length > 0,
+    "the check after the grace timer announced nothing",
+  );
+  assert.equal(fake.agentModel("build"), undefined);
+  assert.match(
+    JSON.stringify(fake.emitted[0].data),
+    /local\/qwen, but provider \\"local\\" is not connected/,
+  );
+
+  // OpenCode publishes model.updated when a provider registers, without a pick or /model-config.
+  fake.models = [...offered, model("local/qwen")];
+  fake.stream.push({
+    type: "model.updated",
+    location: { directory: fake.directory },
+  });
+  await eventually(
+    () => fake.agentModel("build") === "local/qwen",
+    "the ref was not applied once its provider registered",
+  );
+  assert.deepEqual(fake.emitted.at(-1)?.data, { notices: [] });
+  assert.deepEqual((await view()).report.notices, []);
+});
+
 test("the first prompt after a start waits for the check that follows activation", async (t) => {
   const { fake, stop } = await start(t, { settle: false, announced: false });
   // Nothing has asked for a check: OpenCode's config still runs behind the plugin's transform.
