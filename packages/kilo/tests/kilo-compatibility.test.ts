@@ -200,6 +200,35 @@ test("Kilo built-in agents receive refs and legacy build resolves to code for ru
   assert.deepEqual(explicit.document.builtins, { code: "modern" });
 });
 
+test("Kilo reads a model as written: no #variant, and system or permissions are provider options", () => {
+  const { document, notices } = parseModelsDocument(
+    JSON.stringify({
+      defaults: {
+        // Kilo has no "#variant" form, so the whole string is the model.
+        reasoning: "openai/gpt-6#high",
+        coding: {
+          model: "openai/gpt-6",
+          system: "Be brief.",
+          permissions: [],
+        },
+        broken: "gpt-6",
+      },
+    }),
+    "models.jsonc",
+  );
+  assert.deepEqual(document.defaults.reasoning, { model: "openai/gpt-6#high" });
+  // Only OpenCode 2 has `system` and `permissions` as agent keys; on Kilo they stay provider options.
+  assert.deepEqual(document.defaults.coding, {
+    model: "openai/gpt-6",
+    options: { system: "Be brief.", permissions: [] },
+  });
+  assert.deepEqual(notices, [
+    'defaults.broken is not "provider/model" or { "model": "provider/model", ... }; skipped.',
+  ]);
+  assert.equal(host.variantSeparator, undefined);
+  assert.equal(host.agentOnlyKeys, undefined);
+});
+
 test("renamed npm specifiers receive the report consumed by the TUI", async () => {
   const report: ModelProfilesReport = {
     version: 1,

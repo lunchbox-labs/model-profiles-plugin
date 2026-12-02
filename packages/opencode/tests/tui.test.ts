@@ -7,6 +7,7 @@ import {
   type ValueViewerLoader,
   createServerPlugin,
   createTuiPlugin,
+  subscribeAttemptLimit,
 } from "@lunchbox-labs/model-profiles-core/v2";
 import { host } from "../src/host.ts";
 import tuiPlugin from "../src/tui.ts";
@@ -16,6 +17,7 @@ import {
   agent,
   eventually,
   model,
+  pause,
   temporaryProject,
 } from "./fakes.ts";
 
@@ -71,6 +73,7 @@ async function start(
     view?: ModelConfigView | (() => Promise<unknown>);
     viewer?: "missing" | "fails";
     directory?: string | null;
+    environment?: NodeJS.ProcessEnv;
     prepare?: (tui: FakeTui) => void;
   } = {},
 ) {
@@ -110,6 +113,7 @@ async function start(
   const cleanup = await createTuiPlugin(
     host,
     given.viewer === "missing" ? undefined : loadViewer,
+    { subscribeRetryDelay: 1, environment: given.environment ?? {} },
   ).setup(tui.context());
   let stopped = false;
   const stop = async () => {
@@ -181,31 +185,31 @@ test("problems the server already has are toasted once when the TUI starts, and 
 
 test("a problem is toasted when the server reports it, and again only after it went away", async (t) => {
   const { tui } = await start(t);
-  tui.emit("changed", { notices: [fallback] }, directory);
+  await tui.emit("changed", { notices: [fallback] }, directory);
   assert.equal(tui.toasts.length, 1);
   assert.equal(tui.toasts[0].message, fallback);
   // The same problem with a new one beside it toasts only the new one.
-  tui.emit("changed", { notices: [fallback, undefinedRef] }, directory);
+  await tui.emit("changed", { notices: [fallback, undefinedRef] }, directory);
   assert.equal(tui.toasts.length, 2);
   assert.equal(tui.toasts[1].message, undefinedRef);
-  tui.emit("changed", { notices: [fallback, undefinedRef] }, directory);
+  await tui.emit("changed", { notices: [fallback, undefinedRef] }, directory);
   assert.equal(tui.toasts.length, 2);
 
-  tui.emit("changed", { notices: [] }, directory);
-  tui.emit("changed", { notices: [fallback] }, directory);
+  await tui.emit("changed", { notices: [] }, directory);
+  await tui.emit("changed", { notices: [fallback] }, directory);
   assert.equal(tui.toasts.length, 3);
 
   // Another project's server plugin instance reports to its own TUI.
-  tui.emit("changed", { notices: ["elsewhere"] }, "/work/other");
+  await tui.emit("changed", { notices: ["elsewhere"] }, "/work/other");
   // An unreadable report carries no problems.
-  tui.emit("changed", "broken", directory);
+  await tui.emit("changed", "broken", directory);
   assert.equal(tui.toasts.length, 3);
 });
 
 test("a TUI without a location asks the server without one and takes every report", async (t) => {
   const { tui } = await start(t, { directory: null });
   assert.deepEqual(tui.calls, [{ method: "view", input: {}, options: {} }]);
-  tui.emit("changed", { notices: [fallback] }, "/anywhere");
+  await tui.emit("changed", { notices: [fallback] }, "/anywhere");
   assert.equal(tui.toasts.length, 1);
 });
 
@@ -238,7 +242,7 @@ test("the TUI still starts when it cannot subscribe or read the view, and /model
   tui.press("model-profiles.config");
   await toast(3);
   assert.equal(tui.listenerCount("changed"), 1);
-  tui.emit("changed", { notices: [fallback] }, directory);
+  await tui.emit("changed", { notices: [fallback] }, directory);
   assert.equal(tui.toasts.length, 4);
 });
 
@@ -322,7 +326,7 @@ test("following defaultProfile and defaults only are picks too, and new problems
   });
   assert.deepEqual(tui.calls.at(-1)?.input, { followDefaultProfile: true });
   // The problems came with the pick, so the server's report of them is not toasted again.
-  tui.emit("changed", { notices: [fallback, undefinedRef] }, directory);
+  await tui.emit("changed", { notices: [fallback, undefinedRef] }, directory);
   assert.equal(tui.toasts.length, 1);
 
   tui.select = async () => ({
@@ -379,7 +383,7 @@ test("a pick that fails is reported with the reason, whichever way it fails", as
     [
       async () => ({ ok: true }),
       "follow-default-profile",
-      "Could not save defaultProfile (work): its answer could not be read",
+      "Could not save defaultProfile (work): the server plugin's answer could not be read",
     ],
   ];
   for (const [index, [select, value, message]] of failures.entries()) {
@@ -486,7 +490,7 @@ test("a problem's full text opens from the list, and Enter returns to the list",
   tui.press("model-profiles.config");
   (await dialog(1)).choose("notice:1");
   const shown = await value(1);
-  assert.equal(shown.title, "Fallback");
+  assert.equal(shown.title, "Problem");
   assert.equal(shown.message, undefinedRef);
   tui.press("return");
   const list = await dialog(2);
@@ -583,7 +587,7 @@ test("the dialog lists every problem, so the ones it showed are not toasted afte
   notices = [fallback];
   tui.press("model-profiles.config");
   await dialog(1);
-  tui.emit("changed", { notices: [fallback] }, directory);
+  await tui.emit("changed", { notices: [fallback] }, directory);
   assert.deepEqual(tui.toasts, []);
 });
 
@@ -602,7 +606,7 @@ test("after the plugin is disposed it drops its subscription, its value view and
   tui.escape();
   await tick();
   assert.equal(tui.selects.length, 2);
-  tui.emit("changed", { notices: [fallback] }, directory);
+  await tui.emit("changed", { notices: [fallback] }, directory);
   assert.deepEqual(tui.toasts, []);
 });
 
@@ -656,6 +660,182 @@ test("a plugin disposed while a pick is being saved or a value is loading shows 
   assert.deepEqual(tui.toasts, []);
 });
 
+test("a subscription that ends is opened again, and problems reported meanwhile are toasted", async (t) => {
+  let current: ModelConfigView = { report: report() };
+  const { tui, toast } = await start(t, { view: async () => current });
+  assert.equal(tui.subscriptions, 1);
+  // OpenCode's server restarts: the stream ends without an error.
+  current = { report: report({ notices: [fallback] }) };
+  await tui.endStreams("changed");
+  await eventually(() => tui.subscriptions === 2, "not subscribed again");
+  assert.equal((await toast(1)).message, fallback);
+  await tui.emit("changed", { notices: [fallback, undefinedRef] }, directory);
+  assert.equal(tui.toasts.length, 2);
+
+  // A stream that fails is retried the same way.
+  await tui.failStreams("changed", "connection reset");
+  await eventually(() => tui.subscriptions === 3, "not subscribed again");
+  assert.equal(tui.listenerCount("changed"), 1);
+});
+
+test("after three failed subscriptions in a row the TUI stops trying until /model-config opens", async (t) => {
+  const { tui, dialog } = await start(t);
+  tui.subscribeFailure = "no event stream";
+  await tui.endStreams("changed");
+  await pause();
+  assert.equal(tui.listenerCount("changed"), 0);
+  // The first stream ended and two subscriptions failed.
+  assert.equal(tui.subscriptions, 1);
+  tui.subscribeFailure = undefined;
+  await pause();
+  assert.equal(tui.subscriptions, 1);
+
+  tui.press("model-profiles.config");
+  await dialog(1);
+  assert.equal(tui.subscriptions, 2);
+  assert.equal(tui.listenerCount("changed"), 1);
+  await tui.emit("changed", { notices: [fallback] }, directory);
+  assert.equal(tui.toasts.length, 1);
+  assert.equal(subscribeAttemptLimit, 3);
+});
+
+test("a report for another workspace in the same directory is not this TUI's", async (t) => {
+  const { tui } = await start(t, {
+    prepare: (prepared) => {
+      prepared.location = { directory, workspaceID: "wrk_one" };
+    },
+  });
+  assert.deepEqual(tui.calls[0].options, {
+    location: { directory, workspaceID: "wrk_one" },
+  });
+  await tui.emit("changed", { notices: [fallback] }, directory, "wrk_two");
+  await tui.emit("changed", { notices: [fallback] }, directory);
+  assert.deepEqual(tui.toasts, []);
+  await tui.emit("changed", { notices: [fallback] }, directory, "wrk_one");
+  assert.equal(tui.toasts.length, 1);
+  // A report without a location is for every location.
+  await tui.emit("changed", { notices: [undefinedRef] });
+  assert.equal(tui.toasts.length, 2);
+});
+
+test("a profile variable set in the terminal but not for the server is pointed out once", async (t) => {
+  const { tui } = await start(t, {
+    environment: { OPENCODE_MODEL_PROFILE: " home " },
+  });
+  assert.deepEqual(tui.toasts, [
+    {
+      variant: "warning",
+      title: "Model Profiles",
+      message:
+        "OPENCODE_MODEL_PROFILE=home is set in this terminal, but the OpenCode server runs without it, so it does not apply. Set it for the server with `opencode service set env OPENCODE_MODEL_PROFILE <profile>` and restart the service, or start OpenCode with --standalone.",
+      duration: 10_000,
+    },
+  ]);
+  // Opening the dialog reads the view again without saying it again.
+  tui.press("model-profiles.config");
+  await eventually(() => tui.selects.length === 1, "no dialog");
+  assert.equal(tui.toasts.length, 1);
+});
+
+test("a profile variable the server has too, or a different one, is reported as the server has it", async (t) => {
+  const overridden = report({
+    profile: "work",
+    profileSource: "environment",
+    environmentProfile: "work",
+  });
+  const same = await start(t, {
+    view: { report: overridden },
+    environment: { OPENCODE_MODEL_PROFILE: "work" },
+  });
+  assert.deepEqual(same.tui.toasts, []);
+  const different = await start(t, {
+    view: { report: overridden },
+    environment: { OPENCODE_MODEL_PROFILE: "home" },
+  });
+  assert.match(
+    different.tui.toasts[0].message,
+    /^OPENCODE_MODEL_PROFILE=home is set in this terminal, but the OpenCode server runs with OPENCODE_MODEL_PROFILE=work, so it does not apply\./,
+  );
+  // Without the variable in the terminal there is nothing to compare.
+  const unset = await start(t, { view: { report: overridden } });
+  assert.deepEqual(unset.tui.toasts, []);
+});
+
+test("a ref's details have a Back action on the left arrow; the first list has none", async (t) => {
+  const { tui, dialog } = await start(t);
+  tui.press("model-profiles.config");
+  const list = await dialog(1);
+  assert.equal(list.actions, undefined);
+  list.choose("ref:coding");
+  const details = await dialog(2);
+  assert.deepEqual(
+    details.actions?.map((action) => [action.bind, action.title]),
+    [["left", "Back"]],
+  );
+  details.actions.at(0)?.onTrigger();
+  const back = await dialog(3);
+  assert.equal(back.title, "Model config");
+  assert.equal(back.current, "ref:coding");
+  // Escape still closes the whole dialog from the details.
+  back.choose("ref:coding");
+  await dialog(4);
+  tui.escape();
+  await tick();
+  assert.equal(tui.dialogOpen, false);
+  assert.equal(tui.selects.length, 4);
+});
+
+test("a pick the server saved but could not apply says so instead of naming the old profile", async (t) => {
+  const { tui, dialog, toast } = await start(t);
+  tui.select = async () => ({
+    view: { report: report(), saved: { profile: "home" } },
+    notApplied: "agents are busy",
+  });
+  tui.press("model-profiles.config");
+  (await dialog(1)).choose("profile:home");
+  assert.deepEqual(await toast(1), {
+    variant: "warning",
+    title: "Model Profiles",
+    message:
+      "Saved home, but it is not applied yet (agents are busy). Opening /model-config tries again.",
+    duration: 10_000,
+  });
+});
+
+test("the list says Problems, and what a saved pick that is not the current one waits for", async (t) => {
+  const { tui, dialog } = await start(t, {
+    view: {
+      report: report({ notices: [fallback] }),
+      saved: { profile: "home" },
+    },
+  });
+  tui.press("model-profiles.config");
+  const list = (await dialog(1)) as unknown as {
+    options: { value: string; category?: string; footer?: string }[];
+  };
+  const row = (value: string) =>
+    list.options.find((option) => option.value === value);
+  assert.equal(row("notice:0")?.category, "Problems");
+  assert.equal(row("profile:home")?.footer, "saved, not applied yet");
+  tui.escape();
+
+  const overridden = await start(t, {
+    view: {
+      report: report({
+        profileSource: "environment",
+        environmentProfile: "work",
+      }),
+      saved: { profile: "home" },
+    },
+  });
+  overridden.tui.press("model-profiles.config");
+  const second = (await overridden.dialog(1)) as unknown as typeof list;
+  assert.equal(
+    second.options.find((option) => option.value === "profile:home")?.footer,
+    "saved, applies once the variable is gone",
+  );
+});
+
 test("a pick made in the TUI reaches the server plugin and changes the agents' models", async (t) => {
   const project = await temporaryProject(
     t,
@@ -707,7 +887,7 @@ test("a pick made in the TUI reaches the server plugin and changes the agents' m
   assert.equal(fake.agentModel("build"), undefined);
   // The server's own report of the same fallback is not toasted a second time.
   for (const { name, data } of fake.emitted) {
-    tui.emit(name, data, project.directory);
+    await tui.emit(name, data, project.directory);
   }
   assert.equal(tui.toasts.length, 2);
 });

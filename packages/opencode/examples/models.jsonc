@@ -24,12 +24,11 @@
     },
   },
   // Built-in agents have no frontmatter of their own; give them refs here,
-  // or declare a modelRef on their entry in opencode.jsonc.
+  // or declare agents.<name>.request.body.modelRef in opencode.jsonc.
   // Built-ins left out keep OpenCode's default model choice.
   "builtins": {
     "general": "coding",
     "explore": "support",
-    "summary": "system",
     "compaction": "system",
     "title": "system",
   },

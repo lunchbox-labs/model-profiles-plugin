@@ -52,6 +52,8 @@ export function readModelConfigView(
 export interface SelectResult {
   view: ModelConfigView;
   error?: string;
+  /** Why a pick that was saved is not applied yet, when the server could not rebuild its agents for it. */
+  notApplied?: string;
 }
 
 export function readSelectResult(value: unknown): SelectResult | undefined {
@@ -65,6 +67,9 @@ export function readSelectResult(value: unknown): SelectResult | undefined {
   return {
     view,
     ...(typeof value.error === "string" ? { error: value.error } : {}),
+    ...(typeof value.notApplied === "string"
+      ? { notApplied: value.notApplied }
+      : {}),
   };
 }
 

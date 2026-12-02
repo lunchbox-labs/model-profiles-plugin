@@ -119,6 +119,12 @@ export interface ModelConfigViewInput {
   savedProfile: SavedProfile;
   defaultProfile: string | undefined;
   notices: string[];
+  /** Wording that differs where the server outlives the picker: the notices' heading and what a saved pick waits for. */
+  labels?: {
+    notices?: string;
+    pending?: string;
+    overridden?: string;
+  };
 }
 
 export type ModelConfigChoice =
@@ -146,8 +152,8 @@ export function modelConfigOptions(
       ...(pending && profile === savedProfile
         ? [
             report.environmentProfile === undefined
-              ? "saved, applies on reload"
-              : "saved for later processes",
+              ? (input.labels?.pending ?? "saved, applies on reload")
+              : (input.labels?.overridden ?? "saved for later processes"),
           ]
         : []),
     ];
@@ -187,7 +193,7 @@ export function modelConfigOptions(
     ...input.notices.map((notice, index) => ({
       title: notice,
       value: `notice:${index}`,
-      category: "Fallbacks",
+      category: input.labels?.notices ?? "Fallbacks",
     })),
   ];
 }

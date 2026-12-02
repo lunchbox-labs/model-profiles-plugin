@@ -12,6 +12,7 @@ import {
   selectedNotice,
 } from "../model-config-view.ts";
 import type { ModelProfilesReport } from "../report.ts";
+import { processProfile } from "../selection.ts";
 import {
   type ModelConfigView,
   modelProfilesRpc,
@@ -26,6 +27,41 @@ type Context = Plugin.Context;
 type RefResolution = ModelProfilesReport["refs"][number];
 
 const toastTitle = "Model Profiles";
+
+/** Failed subscriptions to the server's problems in a row before the TUI stops trying until /model-config opens. */
+export const subscribeAttemptLimit = 3;
+
+/** What the TUI plugin takes from the process it runs in; tests supply their own. */
+export interface TuiRuntime {
+  /** How long to wait before subscribing to the server's problems again after the stream fails or ends. */
+  subscribeRetryDelay: number;
+  /** The terminal's environment, whose profile variable is compared with the server's. */
+  environment: NodeJS.ProcessEnv;
+}
+
+/** What the dialog says where the server keeps running after a pick, rather than being reloaded for it. */
+const labels = {
+  notices: "Problems",
+  pending: "saved, not applied yet",
+  overridden: "saved, applies once the variable is gone",
+};
+
+interface Location {
+  directory: string;
+  workspaceID?: string | undefined;
+}
+
+/** Whether an event is for this TUI's location; one without a location is for every location. */
+function sameLocation(
+  own: Location | undefined,
+  other: Location | undefined,
+): boolean {
+  return (
+    own === undefined ||
+    other === undefined ||
+    (other.directory === own.directory && other.workspaceID === own.workspaceID)
+  );
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -46,7 +82,8 @@ function listedProviders(context: Context): ConnectedProvider[] {
 function registerModelConfig(
   host: Host,
   context: Context,
-  loadValueViewer?: ValueViewerLoader,
+  loadValueViewer: ValueViewerLoader | undefined,
+  runtime: TuiRuntime,
 ): Plugin.Cleanup {
   let disposed = false;
   let flow = 0;
@@ -63,12 +100,19 @@ function registerModelConfig(
     });
   };
 
-  // The client is read at each call: the host replaces it when its server restarts.
+  // The host keeps one client for the plugin's lifetime and reconnects it itself when its server restarts.
   const server = () => context.client.rpc(modelProfilesRpc);
   const here = () =>
     context.location === undefined
       ? {}
-      : { location: { directory: context.location.directory } };
+      : {
+          location: {
+            directory: context.location.directory,
+            ...(context.location.workspaceID === undefined
+              ? {}
+              : { workspaceID: context.location.workspaceID }),
+          },
+        };
 
   const readView = async (): Promise<ModelConfigView> => {
     const view = readModelConfigView(await server().view({}, here()));
@@ -92,27 +136,85 @@ function registerModelConfig(
     }
   };
 
-  let unsubscribe: (() => void) | undefined;
-  /** Listens for the server's problems. A subscription that failed is tried again whenever /model-config opens. */
-  const subscribe = () => {
-    if (unsubscribe !== undefined || disposed) {
+  const stopping = new AbortController();
+  const stopped = (): boolean => stopping.signal.aborted;
+  /** Waits before the next subscription, or until the plugin is disposed. */
+  const retryDelay = (): Promise<void> =>
+    new Promise((resolve) => {
+      const wait = new AbortController();
+      const done = () => {
+        wait.abort();
+        resolve();
+      };
+      const timer = setTimeout(done, runtime.subscribeRetryDelay);
+      wait.signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+      });
+      stopping.signal.addEventListener("abort", done, {
+        once: true,
+        signal: wait.signal,
+      });
+    });
+
+  /** Toasts the problems the server has now: at the start, and after a time in which nothing was listening. */
+  const catchUp = (): void => {
+    readView()
+      .then((view) => {
+        if (!disposed) {
+          announceFallbacks(view.report.notices);
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  /** Set while a subscription to the server's problems is open. */
+  let listening = false;
+  let listenFailures = 0;
+  /**
+   * Listens for the server's problems. The stream ends when the server restarts, so it is opened again after a
+   * delay; after `subscribeAttemptLimit` failures in a row it stays closed until /model-config opens.
+   */
+  const listen = (): void => {
+    if (listening || stopped()) {
       return;
     }
-    try {
-      unsubscribe = server().events.on("changed", (event) => {
-        if (
-          !disposed &&
-          (context.location === undefined ||
-            event.location.directory === context.location.directory)
-        ) {
-          announceFallbacks(readChangedNotices(event.data));
+    listening = true;
+    const run = async (): Promise<void> => {
+      while (!stopped()) {
+        try {
+          for await (const event of server().events.subscribe("changed", {
+            signal: stopping.signal,
+          })) {
+            listenFailures = 0;
+            if (!stopped() && sameLocation(context.location, event.location)) {
+              announceFallbacks(readChangedNotices(event.data));
+            }
+          }
+        } catch {
+          // An ended stream and a failed one are retried alike.
         }
+        if (stopped()) {
+          return;
+        }
+        listenFailures += 1;
+        if (listenFailures >= subscribeAttemptLimit) {
+          // Until /model-config opens, problems are only listed there.
+          return;
+        }
+        await retryDelay();
+        if (!stopped()) {
+          // Whatever the server reported while nothing was listening.
+          catchUp();
+        }
+      }
+    };
+    run()
+      .catch(() => undefined)
+      .finally(() => {
+        listening = false;
       });
-    } catch {
-      // Until it works, problems are still listed by /model-config.
-    }
   };
-  subscribe();
+  listen();
 
   const choose = async (view: ModelConfigView, choice: ModelConfigChoice) => {
     const label =
@@ -121,13 +223,17 @@ function registerModelConfig(
         : `defaultProfile (${view.defaultProfile ?? "none"})`;
     let error: string | undefined;
     let report: ModelProfilesReport | undefined;
+    let notApplied: string | undefined;
     try {
       const result = readSelectResult(
         await server().select(selectInput(choice), here()),
       );
       error =
-        result === undefined ? "its answer could not be read" : result.error;
+        result === undefined
+          ? "the server plugin's answer could not be read"
+          : result.error;
       report = result?.view.report;
+      notApplied = result?.notApplied;
     } catch (failure) {
       error = errorText(failure);
     }
@@ -139,6 +245,13 @@ function registerModelConfig(
       return;
     }
     const fresh = takeNewNotices(report.notices);
+    if (notApplied !== undefined) {
+      toast("warning", [
+        `Saved ${label}, but it is not applied yet (${notApplied}). Opening /model-config tries again.`,
+        ...fallbackToastLines(fresh),
+      ]);
+      return;
+    }
     if (report.environmentProfile !== undefined) {
       toast(fresh.length > 0 ? "warning" : "info", [
         `Saved ${label} for this worktree. ${host.variables.profile}=${report.environmentProfile} still applies to this ${host.name} server.`,
@@ -152,14 +265,41 @@ function registerModelConfig(
     ]);
   };
 
-  const select = (input: {
-    title: string;
-    options: SelectOption[];
-    current?: string;
-  }): Promise<string | undefined> => {
-    const picked = context.ui.dialog.select<string>(input);
+  /**
+   * Shows a list and answers the row that was picked, "back" for the Back action a list below the first one has, or
+   * undefined when the dialog closed some other way.
+   */
+  const select = async (
+    input: {
+      title: string;
+      options: SelectOption[];
+      current?: string;
+    },
+    nested = false,
+  ): Promise<string | undefined> => {
+    const went = { back: false };
+    const picked = context.ui.dialog.select<string>({
+      ...input,
+      ...(nested
+        ? {
+            actions: [
+              {
+                bind: "left",
+                title: "Back",
+                selection: "none" as const,
+                onTrigger: () => {
+                  // An action leaves the dialog open, and closing it resolves the pick without a value.
+                  went.back = true;
+                  context.ui.dialog.clear();
+                },
+              },
+            ],
+          }
+        : {}),
+    });
     context.ui.dialog.set({ size: "large" });
-    return picked;
+    const value = await picked;
+    return went.back ? "back" : value;
   };
 
   /**
@@ -217,7 +357,9 @@ function registerModelConfig(
   };
 
   const open = async () => {
-    subscribe();
+    // Opening the dialog is also the way to listen again after the subscription gave up.
+    listenFailures = 0;
+    listen();
     const revision = ++flow;
     const current = () => !disposed && revision === flow;
     let view: ModelConfigView;
@@ -242,11 +384,14 @@ function registerModelConfig(
       let selected: string | undefined;
       while (current()) {
         const options = modelRefOptions(host, ref, listedProviders(context));
-        const value = await select({
-          title: `Model ref: ${ref.ref}`,
-          options,
-          ...(selected === undefined ? {} : { current: selected }),
-        });
+        const value = await select(
+          {
+            title: `Model ref: ${ref.ref}`,
+            options,
+            ...(selected === undefined ? {} : { current: selected }),
+          },
+          true,
+        );
         if (value === undefined || !current()) {
           return false;
         }
@@ -285,6 +430,7 @@ function registerModelConfig(
           savedProfile: view.saved?.profile,
           defaultProfile: view.defaultProfile,
           notices: report.notices,
+          labels,
         }),
         current: selected,
       });
@@ -294,7 +440,7 @@ function registerModelConfig(
       selected = value;
       const notice = selectedNotice(value, report.notices);
       if (notice !== undefined) {
-        if (!(await readValue("Fallback", notice))) {
+        if (!(await readValue("Problem", notice))) {
           return;
         }
         continue;
@@ -364,8 +510,21 @@ function registerModelConfig(
 
   readView()
     .then((view) => {
-      if (!disposed) {
-        announceFallbacks(view.report.notices);
+      if (disposed) {
+        return;
+      }
+      announceFallbacks(view.report.notices);
+      // The server part reads the profile variable, and with a shared background server that is not this terminal.
+      const own = processProfile(host, runtime.environment);
+      const { environmentProfile } = view.report;
+      if (
+        own !== undefined &&
+        own !== environmentProfile &&
+        host.serverVariableHint !== undefined
+      ) {
+        toast("warning", [
+          `${host.variables.profile}=${own} is set in this terminal, but the ${host.name} server ${environmentProfile === undefined ? "runs without it" : `runs with ${host.variables.profile}=${environmentProfile}`}, so it does not apply. ${host.serverVariableHint}`,
+        ]);
       }
     })
     .catch(() => undefined);
@@ -373,7 +532,7 @@ function registerModelConfig(
   return () => {
     disposed = true;
     flow += 1;
-    unsubscribe?.();
+    stopping.abort();
     shownValue?.view.dispose();
     shownValue = undefined;
   };
@@ -383,9 +542,14 @@ function registerModelConfig(
 export function createTuiPlugin(
   host: Host,
   loadValueViewer?: ValueViewerLoader,
+  runtime: TuiRuntime = {
+    subscribeRetryDelay: 1_000,
+    environment: process.env,
+  },
 ): Plugin.Definition {
   return {
     id: "model-profiles",
-    setup: (context) => registerModelConfig(host, context, loadValueViewer),
+    setup: (context) =>
+      registerModelConfig(host, context, loadValueViewer, runtime),
   };
 }

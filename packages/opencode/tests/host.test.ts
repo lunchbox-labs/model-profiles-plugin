@@ -131,6 +131,34 @@ test("a ref's model may carry its variant after #, as OpenCode writes model refe
   ]);
 });
 
+test("schema.json accepts the model references the loader does", async () => {
+  const schema = JSON.parse(
+    await readFile(new URL("../schema.json", import.meta.url), "utf8"),
+  ) as { $defs: { modelIdentifier: { pattern: string } } };
+  const pattern = new RegExp(schema.$defs.modelIdentifier.pattern);
+  for (const model of [
+    "openai/gpt-6",
+    "openai/gpt-6#high",
+    "openrouter/anthropic/claude-opus#low",
+    "openai/gpt-6#",
+    "openai/gpt-6#high#low",
+    "gpt-6",
+    "/gpt-6",
+    "openai/gpt 6",
+  ]) {
+    const { document } = parseModelsDocument(
+      host,
+      JSON.stringify({ defaults: { ref: model } }),
+      "models.jsonc",
+    );
+    assert.equal(
+      pattern.test(model),
+      Object.hasOwn(document.defaults, "ref"),
+      model,
+    );
+  }
+});
+
 test("a ref leaves out OpenCode 2's agent keys as well as OpenCode 1's, and schema.json rejects the same keys", async () => {
   const { document, notices } = parseModelsDocument(
     host,

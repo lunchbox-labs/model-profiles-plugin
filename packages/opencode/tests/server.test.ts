@@ -649,6 +649,39 @@ test("a request on the ref's model gets the ref's settings; one on another model
   );
 });
 
+test("a compaction request on the compaction agent's model gets that agent's ref settings", async (t) => {
+  const { fake } = await start(t, {
+    models: `{
+      "defaults": {
+        "coding": { "model": "anthropic/claude-opus", "top_p": 0.9 },
+        "summaries": { "model": "anthropic/claude-haiku", "temperature": 0.1 },
+      },
+      "builtins": { "compaction": "summaries" },
+    }`,
+    agents: [agent("build", { modelRef: "coding" }), agent("compaction")],
+  });
+  // OpenCode names the session's agent on the request and runs it on the compaction agent's model.
+  assert.deepEqual(
+    fake.request("compaction", {
+      agent: "build",
+      model: "anthropic/claude-haiku",
+    }),
+    { temperature: 0.1 },
+  );
+  // Without a model of its own the compaction agent uses the session's, and the session agent's settings fit.
+  assert.deepEqual(
+    fake.request("compaction", {
+      agent: "build",
+      model: "anthropic/claude-opus",
+    }),
+    { topP: 0.9 },
+  );
+  assert.deepEqual(
+    fake.request("compaction", { agent: "build", model: "openai/gpt-6" }),
+    {},
+  );
+});
+
 test("title requests get the title agent's ref settings", async (t) => {
   const { fake } = await start(t, {
     models: `{
@@ -919,6 +952,22 @@ test("a pick saved before the server started is used", async (t) => {
   restarted.activate();
   await restarted.handlers.view({});
   assert.equal(restarted.agentModel("build"), "local/qwen");
+});
+
+test("a pick whose reload OpenCode refuses is saved and answered as not applied yet", async (t) => {
+  const { fake, select, view } = await start(t);
+  fake.reloadFailure = "agents are busy";
+  const refused = await select({ profile: "home" });
+  assert.equal(refused.error, undefined);
+  assert.equal(refused.notApplied, "agents are busy");
+  assert.deepEqual(refused.view.saved, { profile: "home" });
+  assert.equal(refused.view.report.profile, "work");
+  assert.equal(fake.agentModel("build"), "anthropic/claude-opus");
+
+  fake.reloadFailure = undefined;
+  assert.equal((await view()).report.profile, "home");
+  const again = await select({ profile: "home" });
+  assert.equal(again.notApplied, undefined);
 });
 
 test("a pick that cannot be saved or read is answered with the reason and changes nothing", async (t) => {

@@ -50,9 +50,6 @@
         },
         "title": {
           "$ref": "#/$defs/refName"
-        },
-        "summary": {
-          "$ref": "#/$defs/refName"
         }
       }
     }
@@ -65,7 +62,7 @@
     "modelIdentifier": {
       "description": "\"provider/model\", or \"provider/model#variant\" to name a variant as OpenCode does.",
       "type": "string",
-      "pattern": "^[^\\s/]+/\\S+$"
+      "pattern": "^[^\\s/]+/[^\\s#]+(#[^\\s#]+)?$"
     },
     "refs": {
       "type": "object",

@@ -48,6 +48,11 @@ export interface Host {
    */
   readonly variantSeparator?: string;
   /**
+   * How to give the profile variable to the host's server where that is another process than the terminal's, as a
+   * sentence for a toast. Without it the server reads the variable from the process the plugin runs in.
+   */
+  readonly serverVariableHint?: string;
+  /**
    * Set when the host uses `<data directory>/state` as its state directory when that folder is writable at startup
    * and XDG_STATE_HOME is unset. The host decides once per process, so the plugin does too.
    */

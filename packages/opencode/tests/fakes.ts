@@ -426,6 +426,8 @@ export interface FakeSelect {
   title: string;
   options: { title: string; value: string; description?: string }[];
   current?: string;
+  /** The footer actions the dialog offers, each with the key that triggers it. */
+  actions?: { bind: string; title: string; onTrigger: () => void }[];
   /** Picks a row, as Enter on it does. */
   choose: (value: string) => void;
 }
@@ -438,10 +440,17 @@ interface FakeCommand {
   run: () => void;
 }
 
-type RpcListener = (event: {
+interface RpcEvent {
   data: unknown;
-  location: { directory: string };
-}) => void;
+  location?: { directory: string; workspaceID?: string };
+}
+
+interface RpcSubscription {
+  name: string;
+  push: (item: RpcEvent | Error | "end") => void;
+}
+
+const turn = () => new Promise((resolve) => setImmediate(resolve));
 
 /** The parts of OpenCode's TUI a plugin sees: one dialog at a time, toasts, key layers and the server's RPC. */
 export class FakeTui {
@@ -452,14 +461,16 @@ export class FakeTui {
   readonly calls: { method: string; input: unknown; options: unknown }[] = [];
   /** The models the TUI has listed for the location; undefined until it has. */
   models: { providerID: string; id: string }[] | undefined;
-  location: { directory: string } | undefined;
+  location: { directory: string; workspaceID?: string } | undefined;
   view: (input: unknown) => Promise<unknown> = async () => ({});
   select: (input: unknown) => Promise<unknown> = async () => ({});
   subscribeFailure: string | undefined;
   /** What `dialog.show` put on screen, until it closes. */
   shown: unknown;
   private open: { close: () => void } | undefined;
-  private readonly listeners = new Map<string, Set<RpcListener>>();
+  /** How often the plugin opened a subscription to an RPC event. */
+  subscriptions = 0;
+  private readonly streams = new Set<RpcSubscription>();
 
   constructor(directory: string | undefined) {
     this.location = directory === undefined ? undefined : { directory };
@@ -492,14 +503,51 @@ export class FakeTui {
     return false;
   }
 
-  emit(name: string, data: unknown, directory: string): void {
-    for (const listener of this.listeners.get(name) ?? []) {
-      listener({ data, location: { directory } });
+  private async deliver(
+    name: string,
+    item: RpcEvent | Error | "end",
+  ): Promise<void> {
+    for (const stream of [...this.streams]) {
+      if (stream.name === name) {
+        stream.push(item);
+      }
     }
+    // The plugin reads its subscription in a loop of its own.
+    await turn();
+    await turn();
+  }
+
+  /** The server plugin emits an RPC event; without a directory it carries no location. */
+  emit(
+    name: string,
+    data: unknown,
+    directory?: string,
+    workspaceID?: string,
+  ): Promise<void> {
+    return this.deliver(name, {
+      data,
+      ...(directory === undefined
+        ? {}
+        : {
+            location: {
+              directory,
+              ...(workspaceID === undefined ? {} : { workspaceID }),
+            },
+          }),
+    });
+  }
+
+  /** The event stream ends, as it does when OpenCode's server restarts. */
+  endStreams(name: string): Promise<void> {
+    return this.deliver(name, "end");
+  }
+
+  failStreams(name: string, message: string): Promise<void> {
+    return this.deliver(name, new Error(message));
   }
 
   listenerCount(name: string): number {
-    return this.listeners.get(name)?.size ?? 0;
+    return [...this.streams].filter((stream) => stream.name === name).length;
   }
 
   context(): TuiPlugin.Context {
@@ -516,14 +564,52 @@ export class FakeTui {
           view: call("view"),
           select: call("select"),
           events: {
-            on: (name: string, listener: RpcListener) => {
+            subscribe: (name: string, options: { signal: AbortSignal }) => {
               if (this.subscribeFailure !== undefined) {
                 throw new Error(this.subscribeFailure);
               }
-              const listeners = this.listeners.get(name) ?? new Set();
-              listeners.add(listener);
-              this.listeners.set(name, listeners);
-              return () => listeners.delete(listener);
+              this.subscriptions += 1;
+              const { streams } = this;
+              const { signal } = options;
+              return {
+                async *[Symbol.asyncIterator](): AsyncGenerator<RpcEvent> {
+                  const queue: (RpcEvent | Error | "end")[] = [];
+                  let wake: (() => void) | undefined;
+                  const stream: RpcSubscription = {
+                    name,
+                    push: (item) => {
+                      queue.push(item);
+                      wake?.();
+                    },
+                  };
+                  streams.add(stream);
+                  signal.addEventListener("abort", () => wake?.(), {
+                    once: true,
+                  });
+                  try {
+                    for (;;) {
+                      while (queue.length === 0 && !signal.aborted) {
+                        await new Promise<void>((resolve) => {
+                          wake = resolve;
+                        });
+                      }
+                      if (signal.aborted) {
+                        return;
+                      }
+                      const item = queue.shift()!;
+                      if (item === "end") {
+                        return;
+                      }
+                      if (item instanceof Error) {
+                        throw item;
+                      }
+                      yield item;
+                    }
+                  } finally {
+                    streams.delete(stream);
+                  }
+                },
+              };
             },
           },
         }),

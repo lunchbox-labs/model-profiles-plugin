@@ -155,6 +155,11 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Writes to the server process's standard error. That is visible where the server runs in the foreground; the
+ * host's background service discards it, so nothing a user must see is only written here: every current problem is
+ * also in the `view` the TUI part reads.
+ */
 function warn(message: string): void {
   console.warn(`${logPrefix} ${message}`);
 }
@@ -682,6 +687,8 @@ export function createServerPlugin(
       }
     };
 
+    /** Why the last pass could not read or apply the inputs; a pick made meanwhile is saved but not applied. */
+    let refreshProblem: string | undefined;
     let refreshing: Promise<void> | undefined;
     let refreshRequested = false;
     /**
@@ -696,7 +703,9 @@ export function createServerPlugin(
             refreshRequested = false;
             try {
               await refreshOnce();
+              refreshProblem = undefined;
             } catch (error) {
+              refreshProblem = errorText(error);
               warn(
                 `Could not refresh model refs (${errorText(error)}); the last ones stay applied.`,
               );
@@ -819,11 +828,16 @@ export function createServerPlugin(
           return { view: view(), error: errorText(error) };
         }
         await refresh();
-        return { view: view() };
+        return {
+          view: view(),
+          ...(refreshProblem === undefined
+            ? {}
+            : { notApplied: refreshProblem }),
+        };
       },
     });
     report.toTui = (notices) => rpc.events.emit("changed", { notices });
-    for (const kind of ["context", "compaction", "generate"] as const) {
+    for (const kind of ["context", "generate"] as const) {
       await context.session.hook(kind, (event) => {
         try {
           applyRefSettings(applied.settings.get(event.agent), event);
@@ -832,6 +846,21 @@ export function createServerPlugin(
         }
       });
     }
+    await context.session.hook("compaction", (event) => {
+      try {
+        // A compaction request names the session's agent, but runs on the compaction agent's model when that
+        // agent has one. The settings of the ref that put the request on its model are the ones that fit.
+        const compaction = applied.settings.get("compaction");
+        applyRefSettings(
+          compaction?.model === `${event.model.providerID}/${event.model.id}`
+            ? compaction
+            : applied.settings.get(event.agent),
+          event,
+        );
+      } catch {
+        // The request keeps the settings the host built.
+      }
+    });
     await context.session.hook("title", (event) => {
       try {
         applyRefSettings(applied.settings.get("title"), event);

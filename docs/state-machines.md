@@ -43,7 +43,7 @@ stateDiagram-v2
 - The transform runs after OpenCode's config, as [Transform placement](#transform-placement) arranges, so it sees an agent's own `model` next to its ref. A declared `modelRef` replaces the agent's own model; a `builtins` entry applies only to a built-in that has neither a `modelRef` nor a model of its own, which includes the title agent's model from `small_model`.
 - A ref whose model is not in `available` is not applied and gets a notice. A ref whose variant its model does not offer is applied without the variant, with a notice. A `builtins` entry for an agent the editor does not hold is skipped with a notice, so the plugin never creates an agent.
 - If resolving throws, the transform catches it: nothing is applied, a notice says so, and `modelRef` is still taken off where the editor allows. The next rebuild runs the transform afresh. The transform never throws, because OpenCode detaches everything the plugin registered when one does.
-- The session hooks read `applied.settings`: a request by an agent on its applied ref's model gets the ref's `temperature`, `top_p` and options; any other request is left alone. A hook that throws internally leaves the request as OpenCode built it.
+- The session hooks read `applied.settings`: a request by an agent on its applied ref's model gets the ref's `temperature`, `top_p` and options; any other request is left alone. A compaction request names the session's agent but runs on the compaction agent's model when that agent has one, so it gets the compaction agent's ref settings when it is on that ref's model, and the session agent's otherwise. A hook that throws internally leaves the request as OpenCode built it.
 
 ```mermaid
 stateDiagram-v2
@@ -104,7 +104,7 @@ stateDiagram-v2
 
 - Triggers: a `model.updated`, `config.updated`, `agent.updated` or `plugin.updated` event for this location, each new event subscription after a failure, the `view` RPC method (the TUI starting or opening `/model-config`), the `select` RPC method after it wrote the selection, and a timer `startupCheckDelay` (500 ms) after setup. OpenCode publishes `plugin.updated` when the activation that ran `setup` has ended, which is when its config has registered; the timer covers a subscription that opened too late to see it.
 - An unchanged signature reloads nothing, so repeated events cost one read and one listing each and no rebuild. The plugin's own reloads and moves publish `agent.updated`, and the pass that follows finds nothing to do.
-- A read or reload error is logged and leaves the last inputs applied; the next trigger tries again. A models file that cannot be parsed is not an error here: it is a loaded state with notices.
+- A read or reload error is logged, kept as `refreshProblem` and leaves the last inputs applied; the next trigger tries again. A pick saved during such a pass is answered with `notApplied`, so the TUI does not name the old profile as the one in use. A models file that cannot be parsed is not an error here: it is a loaded state with notices.
 - The RPC methods await the pass, so `applied` reflects the new inputs and the final placement before they answer.
 - Once the plugin is disposed, a pass in flight stops before storing or reloading and no further pass starts; the startup timer is cleared.
 
@@ -174,19 +174,27 @@ stateDiagram-v2
 
 `registerModelConfig` in `packages/core/src/v2/tui.ts` keeps `shownNotices`, the problems the user has been shown. A list of problems reaches the TUI four ways: the `view` read at setup, a `changed` event for this location, the `view` read when `/model-config` opens and the answer to a pick. Each replaces `shownNotices`. The first, second and fourth toast the problems the previous list did not have; the dialog lists them all itself. A problem that goes away and comes back is new again.
 
-- The subscription to `changed` is made at setup. If it throws, it is tried again each time `/model-config` is asked for, and until then the dialog still shows the current problems.
+- `listen` opens the subscription to `changed` at setup and reads it in a loop of its own (`listening`). An event for another location is ignored: the directory and the workspace both have to match, and an event without a location is for every location.
+- The stream ends when OpenCode's server restarts, and can fail. Either way the loop waits `subscribeRetryDelay` (1 s), reads the `view` to toast what the server reported while nothing was listening, and subscribes again. An event that arrives resets the failure count.
+- After `subscribeAttemptLimit` (3) failures in a row the loop ends. Opening `/model-config` resets the count and starts it again, and until then the dialog still shows the current problems.
 - A failed `view` read at setup shows nothing; `/model-config` reports the server as unreachable when asked.
-- Disposing the plugin unsubscribes, and later events toast nothing.
+- The `view` read at setup also compares the profile variable in the TUI's own environment with the one the server reports. When the terminal has one the server does not apply, a warning toast says so once and how to set it for the server.
+- Disposing the plugin aborts the subscription and the retry delay, and later events toast nothing.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Subscribed: setup
-    [*] --> Unsubscribed: setup, subscribing throws
-    Unsubscribed --> Subscribed: /model-config asked for, subscribing works
-    Unsubscribed --> Unsubscribed: /model-config asked for, subscribing throws
-    Subscribed --> Subscribed: changed event, new problems toasted
+    [*] --> Retrying: setup, subscribing throws
+    Subscribed --> Subscribed: changed event for this location, new problems toasted
+    Subscribed --> Retrying: stream ends or fails
+    Retrying --> Subscribed: delay over, view read for missed problems, subscribed
+    Retrying --> Retrying: subscribing fails again, fewer than three in a row
+    Retrying --> Stopped: third failure in a row
+    Stopped --> Subscribed: /model-config asked for, subscribing works
+    Stopped --> Retrying: /model-config asked for, subscribing throws
     Subscribed --> [*]: plugin disposed
-    Unsubscribed --> [*]: plugin disposed
+    Retrying --> [*]: plugin disposed
+    Stopped --> [*]: plugin disposed
 ```
 
 ### /model-config flow
@@ -194,9 +202,9 @@ stateDiagram-v2
 One flow runs at a time: `flow` is a revision that each open increments, and every step checks it and `disposed` before acting, so a slower earlier open, or one in progress when the plugin is disposed, opens nothing.
 
 - Open calls the `view` RPC method. If the call throws or its answer cannot be read, a warning toast names the reason and the config key to check, and the flow ends.
-- The list, a ref's details and a value are OpenCode dialogs. OpenCode shows one dialog at a time and resolves a select dialog with nothing both when the user presses Escape and when another dialog replaces it. The flow cannot tell these apart, and opening its own dialog again would close the other one, so either ends the whole flow. Going back is explicit: the **← Back** row from a ref's details, and Enter from a value.
+- The list, a ref's details and a value are OpenCode dialogs. OpenCode shows one dialog at a time and resolves a select dialog with nothing both when the user presses Escape and when another dialog replaces it. The flow cannot tell these apart, and opening its own dialog again would close the other one, so either ends the whole flow. Going back is explicit: the **Back** action (left arrow) or the **← Back** row from a ref's details, and Enter from a value. The action closes the dialog itself after marking that it went back, since an action leaves a select dialog open.
 - A value is shown by the [value view](#value-view). When there is no viewer or it fails to load, the value is toasted and the flow continues at the row it came from.
-- A profile, Defaults only or Follow defaultProfile row ends the flow and calls the `select` RPC method. Its answer is toasted: the profile in use with any new problems, that the choice is saved while the profile variable still applies to this server, or why it could not be saved (the server's error, a call that threw, or an unreadable answer). A failed pick changes nothing; the user picks again.
+- A profile, Defaults only or Follow defaultProfile row ends the flow and calls the `select` RPC method. Its answer is toasted: the profile in use with any new problems, that the choice is saved but not applied yet when the server could not rebuild its agents (`notApplied`), that the choice is saved while the profile variable still applies to this server, or why it could not be saved (the server's error, a call that threw, or an unreadable answer). A failed pick changes nothing; the user picks again.
 
 ```mermaid
 stateDiagram-v2
@@ -206,7 +214,7 @@ stateDiagram-v2
     Reading --> Closed: a newer flow started, or plugin disposed
     Reading --> List: view read
     List --> RefDetails: ref row
-    RefDetails --> List: Back row
+    RefDetails --> List: Back action or Back row
     RefDetails --> Value: detail row with a value
     List --> Value: fallback row
     Value --> RefDetails: Enter, from a detail
@@ -215,6 +223,7 @@ stateDiagram-v2
     Value --> List: viewer missing or failed, value toasted, from a fallback
     List --> Picking: profile, Defaults only or Follow defaultProfile
     Picking --> Closed: saved and applied, "Using" toast
+    Picking --> Closed: saved, agents not rebuilt, "not applied yet" toast
     Picking --> Closed: saved, profile variable still applies, toast
     Picking --> Closed: not saved, warning toast
     List --> Closed: Escape or replaced by another dialog

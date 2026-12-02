@@ -11,15 +11,7 @@ export const host: Host = {
     configDirectory: "OPENCODE_CONFIG_DIR",
     testHome: "OPENCODE_TEST_HOME",
   },
-  builtInAgents: [
-    "build",
-    "plan",
-    "general",
-    "explore",
-    "compaction",
-    "title",
-    "summary",
-  ],
+  builtInAgents: ["build", "plan", "general", "explore", "compaction", "title"],
   agentOnlyKeys: [
     "system",
     "instructions",
@@ -28,4 +20,6 @@ export const host: Host = {
     "request",
   ],
   variantSeparator: "#",
+  serverVariableHint:
+    "Set it for the server with `opencode service set env OPENCODE_MODEL_PROFILE <profile>` and restart the service, or start OpenCode with --standalone.",
 };
