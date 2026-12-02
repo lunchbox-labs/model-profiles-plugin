@@ -57,6 +57,7 @@ Run these from the repository root. Each covers every package unless it names a 
 | `npm run test:opencode` | The OpenCode package's tests: its profile, and the OpenCode 2 adapter driven through fakes of OpenCode's server and TUI contexts |
 | `npm run test:kilo` | The Kilo package's tests: the OpenCode 1 adapter and most shared behaviour, and Kilo's directories, variables, agents and organization |
 | `npm run test:render` | The value view of each host against that host's OpenTUI version, in OpenTUI's test renderer. Needs Bun; not part of CI |
+| `npm run test:native` | The packed OpenCode package in a real OpenCode server, driven through its HTTP API: loading, refs on the config's agents, `builtins`, a pick and an edited `models.jsonc`. Installs the `@opencode/cli` platform package; `OPENCODE_TEST_VERSION` is `floor`, `latest-compatible` (the default) or an exact version |
 | `npm run test:package` | Packed tarballs: installing each host package on its own outside the workspace, the server and TUI exports and declarations, and that the core is inlined once and never named or installed |
 
 Run `npm test` for a change to the core, since it reaches both hosts. Tests should protect observable behavior, safety boundaries and host contracts. The [shared standards](https://github.com/lunchbox-labs/.github/blob/main/agent-guidance/common.md#meaningful-tests) define the testing policy.
