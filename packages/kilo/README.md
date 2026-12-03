@@ -1,5 +1,8 @@
 # Kilo Model Profiles
 
+> [!WARNING]
+> Model Profiles is no longer maintained, and this package's 0.3 release gets no further updates. To choose models without it, set `model` on each agent and `model` and `small_model` at the top level of `kilo.jsonc`.
+
 Choose agent models by name: give each agent a `modelRef`, map refs to models in one `models.jsonc`, and switch between profiles of concrete models per worktree with `/model-config`.
 
 Requires Node **22.18+**. Built for Kilo CLI **7.8.x**, starting at **7.8.27**. For OpenCode, use [@lunchbox-labs/opencode-model-profiles](https://www.npmjs.com/package/@lunchbox-labs/opencode-model-profiles) instead.
