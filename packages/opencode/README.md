@@ -1,5 +1,8 @@
 # OpenCode Model Profiles
 
+> [!WARNING]
+> Deprecated.
+
 Choose agent models by name: give each agent a `modelRef`, map refs to models in one `models.jsonc`, and switch between profiles of concrete models per worktree with `/model-config`.
 
 Requires Node **22.18+**. Built for OpenCode **1.19.x**, starting at **1.19.0**. For Kilo CLI, use [@lunchbox-labs/kilo-model-profiles](https://www.npmjs.com/package/@lunchbox-labs/kilo-model-profiles) instead.

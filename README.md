@@ -1,5 +1,8 @@
 # Model Profiles
 
+> [!WARNING]
+> Deprecated.
+
 Choose agent models by name: give each agent a `modelRef`, map refs to models in one `models.jsonc`, and switch between profiles of concrete models per worktree with `/model-config`.
 
 | Host            | Package                                                     |
